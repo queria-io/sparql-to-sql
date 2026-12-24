@@ -273,6 +273,23 @@ const columnsOf = tm => (tm.column !== undefined ? [tm.column] : tm.template ? t
 const iriSafeJs = s => [...s].map(c => (/[A-Za-z0-9._~-]/.test(c) || c.codePointAt(0) > 127 ? c : '%' + c.charCodeAt(0).toString(16).toUpperCase().padStart(2, '0'))).join('');
 const fromIriSafe = s => { try { const v = decodeURIComponent(s); return iriSafeJs(v) === s ? v : undefined; } catch { return undefined; } };
 
+// The text at each column of a template, taking the first place where each literal part fits, or null.
+// (A regular expression would backtrack: its time grows with a power of the number of columns.)
+const splitByTemplate = (template, s) => {
+  const values = [];
+  let at = 0, open = false;
+  for (const [i, p] of template.entries()) {
+    if (p.str === undefined) { if (open) values.push(''); open = true; continue; }
+    const last = i === template.length - 1;
+    const found = !open ? (s.startsWith(p.str, at) ? at : -1) : last ? (s.endsWith(p.str) ? s.length - p.str.length : -1) : s.indexOf(p.str, at);
+    if (found < at) return null;
+    if (open) values.push(s.slice(at, found));
+    at = found + p.str.length; open = false;
+  }
+  if (open) return [...values, s.slice(at)];
+  return at === s.length ? values : null;
+};
+
 // Constant RDF term vs term map: false (never matches) or a list of SQL conditions
 const matchConstant = (tm, term, alias) => {
   const tag = term.termType === 'NamedNode' ? 'I' : term.language ? '@' + term.language.toLowerCase() : term.datatype?.value ?? X('string');
@@ -282,10 +299,9 @@ const matchConstant = (tm, term, alias) => {
   const eq = (c, v) => (/^VARCHAR/i.test(tm.types?.[c] ?? '') ? `${col(alias, c)} = ${lit(v)}` : `CAST(${col(alias, c)} AS VARCHAR) = ${lit(v)}`);
   if (tm.column !== undefined) return [eq(tm.column, term.value)];
   // invert the template: literal parts must match, column parts become equalities
-  const re = new RegExp('^' + tm.template.map(p => (p.str !== undefined ? p.str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') : '(.*?)')).join('') + '$', 's');
-  const m = re.exec(term.value);
+  const m = splitByTemplate(tm.template, term.value);
   if (!m) return false;
-  const values = m.slice(1).map(v => (tm.tag === 'I' ? fromIriSafe(v) : v));
+  const values = m.map(v => (tm.tag === 'I' ? fromIriSafe(v) : v));
   return values.includes(undefined) ? false : tm.template.filter(p => p.col).map((p, i) => eq(p.col, values[i]));
 };
 
@@ -566,7 +582,7 @@ const rawValue = (tag, iri) => {
 const values = (vals, other = null) => {
   const vars = [...new Set(vals.flatMap(row => Object.keys(row)))].map(k => k.replace(/^\?/, ''));
   if (!vars.length) return { sql: `SELECT 1 AS "_" FROM range(${vals.length})`, vars: new Map() };
-  const at = (row, v) => row['?' + v] ?? row[v];
+  const at = (row, v) => row['?' + v];
   const rawTag = v => {
     const i = other?.vars.get(v);
     const t = i && !i.nullable && i.tags.size === 1 ? [...i.tags][0] : null;
@@ -1217,12 +1233,21 @@ const DEFAULT_PREFIXES = { xsd: XSD, rdf: 'http://www.w3.org/1999/02/22-rdf-synt
 export const mappingPrefixes = turtle => { const p = {}; new TurtleParser().parse(turtle, null, (k, v) => { p[k] = v.value ?? v; }); return p; };
 // Brackets nested deeper than any hand-written query: the parser's time grows with the square of the depth
 const MAX_DEPTH = 200;
-const checkDepth = sparql => {
+// counted on the parser's own tokens, so strings, IRIs and comments cannot hide a bracket
+const limitDepth = parser => {
+  const { lexer } = parser;
   let depth = 0;
-  // skip IRIs, strings and comments
-  for (const [token] of String(sparql).matchAll(/<[^<>"{}|^`\\\x00-\x20]*>|"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|#[^\n]*|[({[\])}]/g)) {
-    if ('({['.includes(token)) { if (++depth > MAX_DEPTH) unsupported(`brackets nested deeper than ${MAX_DEPTH}`); } else if (')}]'.includes(token)) depth--;
-  }
+  parser.lexer = Object.create(lexer, { lex: { value() {
+    const token = lexer.lex.call(this);
+    if (['(', '{', '['].includes(this.yytext)) { if (++depth > MAX_DEPTH) unsupported(`brackets nested deeper than ${MAX_DEPTH}`); }
+    else if ([')', '}', ']'].includes(this.yytext)) depth--;
+    return token;
+  } } });
+  return parser;
+};
+// sparqljs fails with a TypeError on a few valid forms, such as { [ ex:p ?o ] . } in a CONSTRUCT template
+const parse = (parser, sparql) => {
+  try { return limitDepth(parser).parse(sparql); } catch (e) { if (e instanceof TypeError) unsupported('syntax the parser cannot read'); throw e; }
 };
 // Running out of stack or string length means the query is too deeply nested, not that something is broken
 export const translate = (...args) => {
@@ -1230,8 +1255,7 @@ export const translate = (...args) => {
 };
 const translateQuery = (sparql, branches, { prefixes = {}, baseIRI, maxSqlLength: limit = 2_000_000 } = {}) => {
   aliasCounter = 0; hiddenCounter = 0; maxSqlLength = limit;
-  checkDepth(sparql);
-  const q = new Parser({ skipValidation: true, prefixes: { ...DEFAULT_PREFIXES, ...prefixes }, baseIRI }).parse(sparql);
+  const q = parse(new Parser({ skipValidation: true, prefixes: { ...DEFAULT_PREFIXES, ...prefixes }, baseIRI }), sparql);
   normalizeIris(q, /^[A-Za-z][A-Za-z0-9+.-]*:\/\/[^/?#]*\//.exec(q.base ?? baseIRI ?? '')?.[0]);
   const names = renameVariables(q);
   const ctx = currentCtx = { branches, baseIRI: q.base ?? baseIRI, dataset: q.from && (q.from.default.length || q.from.named.length) ? { default: q.from.default, named: q.from.named } : undefined };

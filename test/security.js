@@ -80,6 +80,21 @@ for (const name of Object.keys(DEEP(1))) test(`size: nested ${name} grows linear
 test('size: over the limit is Unsupported', () => assert.throws(() => translate(`${P}SELECT * { ${'?x ?p ?o . '.repeat(50)} }`, mapping, { maxSqlLength: 10_000 }), Unsupported));
 test('size: deep nesting is Unsupported, not a crash', () => assert.throws(() => translate(`${P}SELECT * { ${'{'.repeat(20_000)} ?x ex:name ?n ${'}'.repeat(20_000)} }`, mapping), Unsupported));
 
+test('size: brackets cannot hide behind strings, comments or escapes', () => {
+  const deep = `${'{'.repeat(1000)} ?x ex:name ?n ${'}'.repeat(1000)}`;
+  for (const q of [`?x ex:name """a"b""" . ${deep} ?x ex:name ""`, `#\r ${deep} \n`, `?x ex:a\\# ?z . ${deep} \n`])
+    assert.throws(() => translate(`${P}SELECT * { ${q} }`, mapping), { message: /nested deeper/ });
+});
+test('time: matching an IRI against a template with many columns is linear', () => {
+  const branches = compileMapping(`@prefix rr: <http://www.w3.org/ns/r2rml#> . <#M> rr:logicalTable [ rr:tableName "t" ];
+    rr:subjectMap [ rr:template "http://e/{a}/{b}/{c}/{d}/x"; rr:class <http://e/C> ].`);
+  const start = performance.now();
+  translate(`SELECT * { <http://e/${'/'.repeat(20_000)}y> a ?c }`, branches);
+  assert.ok(performance.now() - start < 1000);
+  const { sql } = translate('SELECT * { <http://e/1/2//4%2F5/x> a ?c }', branches);
+  for (const c of [`"a" AS VARCHAR) = '1'`, `"b" AS VARCHAR) = '2'`, `"c" AS VARCHAR) = ''`, `"d" AS VARCHAR) = '4/5'`]) assert.ok(sql.includes(c) || sql.includes(c.replace(' AS VARCHAR)', '')), c);
+});
+
 // ---------- 3. names and terms ----------
 test('names: ?a and ?A are two variables', async () => {
   const { head, results } = await run('SELECT ?a ?A { ?a ex:name ?A } ORDER BY ?A');
@@ -94,6 +109,10 @@ test('names: internal and odd names', async () => {
   assert.equal(await count('SELECT * { ?__one ex:name ?__path1 . ?__row ex:next+ ?__gk1 . ?__one ex:next ?__proto__ }'), 27);
   assert.equal((await run('SELECT ?__proto__ { ?__proto__ ex:name "x" }')).results.bindings.length, 1);
 });
+test('names: a variable named like a property every object has', async () => {
+  assert.deepEqual((await run('SELECT * { VALUES (?constructor ?toString) { (UNDEF 1) } }')).results.bindings.map(b => Object.keys(b)), [['toString']]);
+});
+test('syntax the parser cannot read is Unsupported', () => assert.throws(() => translate(`${P}CONSTRUCT { [ ex:p ?n ] . } { ?x ex:name ?n }`, mapping), Unsupported));
 test('names: blank nodes with similar labels', async () => assert.equal(await count('SELECT * { _:a.b ex:name ?n . _:ab ex:name ?m }'), 9));
 test('names: a table called edges works in paths', async () => assert.equal(await count('SELECT * { ?x (ex:next+)* ?y }'), 15));
 test('terms: IRIs match exactly', async () => {
