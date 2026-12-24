@@ -113,10 +113,28 @@ test('names: a variable named like a property every object has', async () => {
   assert.deepEqual((await run('SELECT * { VALUES (?constructor ?toString) { (UNDEF 1) } }')).results.bindings.map(b => Object.keys(b)), [['toString']]);
 });
 test('syntax the parser cannot read is Unsupported', () => assert.throws(() => translate(`${P}CONSTRUCT { [ ex:p ?n ] . } { ?x ex:name ?n }`, mapping), Unsupported));
+test('names: variables named like lambda parameters', async () => {
+  const names = Array.from({ length: 40 }, (_, i) => `h${i}`);
+  assert.equal(await count(`SELECT * { ?h1 ex:age ?h2 ${names.slice(3).map(n => `BIND(1 AS ?${n})`).join(' ')} FILTER(((?h2 + 1) + 1) + 1 > 0) BIND(((?h2 + 1) * 2) + 1 AS ?z) }`), 3);
+});
 test('names: blank nodes with similar labels', async () => assert.equal(await count('SELECT * { _:a.b ex:name ?n . _:ab ex:name ?m }'), 9));
 test('names: a table called edges works in paths', async () => assert.equal(await count('SELECT * { ?x (ex:next+)* ?y }'), 15));
 test('terms: IRIs match exactly', async () => {
   for (const i of ['%zz', '%61', 'c/d', 'c%2fd', '%']) assert.equal(await count(`SELECT * { <http://e/p/${i}> ex:name ?n }`), 0, i);
+});
+test('terms: constants match columns by their RDF form', async () => {
+  await db.run(`CREATE TABLE forms AS SELECT 'x-y' AS a, 'z' AS b, 2.5::DOUBLE AS d, 1.50::DECIMAL(5, 2) AS m, TIMESTAMP '2024-01-31 10:20:30' AS t, 'ab'::BLOB AS h, 'rel' AS r`);
+  const M = `@prefix rr: <http://www.w3.org/ns/r2rml#> . @prefix ex: <http://e/> .
+    <http://m/F> rr:logicalTable [ rr:tableName "forms" ]; rr:subjectMap [ rr:template "http://e/{a}-{b}" ];
+      ${[...'dmth'].map(c => `rr:predicateObjectMap [ rr:predicate ex:${c}; rr:objectMap [ rr:column "${c}" ] ];`).join('\n')}
+      rr:predicateObjectMap [ rr:predicate ex:r; rr:objectMap [ rr:column "r"; rr:termType rr:IRI ], [ rr:template "{r}/{b}" ] ];
+      rr:predicateObjectMap [ rr:predicate ex:l; rr:objectMap [ rr:template "{a} {b}"; rr:termType rr:Literal ] ].`;
+  const branches = compileMapping(M, { columns: await tableColumns(db, M), baseIRI: 'http://base/' });
+  const matches = async pattern => (await db.runAndReadAll(translate(`${P}ASK { ${pattern} }`, branches).sql)).getRowObjectsJson()[0].ask;
+  for (const o of ['ex:d 2.5E0', 'ex:d "2.5E0"^^xsd:double', 'ex:m 1.5', 'ex:t "2024-01-31T10:20:30"^^xsd:dateTime', 'ex:h "6162"^^xsd:hexBinary', 'ex:r <http://base/rel>', 'ex:r <http://base/rel/z>', 'ex:l "x-y z"'])
+    assert.ok(await matches(`<http://e/x-y-z> ${o}`), o);
+  for (const o of ['ex:d 2.5', 'ex:d 2.6E0', 'ex:r <http://e/rel>', 'ex:l "x-y  z"']) assert.ok(!await matches(`<http://e/x-y-z> ${o}`), o);
+  assert.ok(!await matches('<http://e/x-yz> ex:d ?d'));
 });
 test('terms: a query cannot make a string into an IRI by its datatype', async () => {
   const { results } = await run('SELECT (STRDT("x", IRI("I")) AS ?a) (STRLANG("x", "") AS ?b) (IRI("a> <b") AS ?c) { }');
