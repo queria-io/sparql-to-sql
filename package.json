@@ -13,7 +13,9 @@
   "scripts": {
     "fetch-tests": "node scripts/fetch-w3c-tests.js",
     "test:r2rml": "node test/r2rml.js",
-    "test:sparql": "node test/sparql.js"
+    "test:sparql": "node test/sparql.js",
+    "test:random": "node test/differential.js",
+    "test:security": "node test/security.js"
   },
   "dependencies": {
     "n3": "^2.13.12",

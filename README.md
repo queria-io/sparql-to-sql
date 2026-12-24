@@ -28,7 +28,7 @@ Reads an R2RML mapping (Turtle) and checks it. Throws `MappingError` for a mappi
 | Option | Description |
 | --- | --- |
 | `columns(table)` | The columns of a table or `rr:sqlQuery`, as `[{ name, type }]`. Used to check column references and to choose the datatype of literals. |
-| `keys(table)` | Columns that identify a row. Optional. With keys, the SQL skips `DISTINCT` where rows are already distinct and reads a row once for patterns that share its subject. |
+| `keys(table)` | Columns that identify a row and are never NULL (a primary key). Optional. With keys, the SQL skips `DISTINCT` where rows are already distinct and reads a row once for patterns that share its subject. |
 | `baseIRI` | Base IRI for relative IRIs made by templates and columns. |
 | `identifiers` | How a column reference matches a column name: `'insensitive'` (default, as DuckDB), `'lower'` or `'upper'` (SQL standard folding of unquoted names). |
 
@@ -38,13 +38,17 @@ Reads an R2RML mapping (Turtle) and checks it. Throws `MappingError` for a mappi
 
 ### `translate(sparql, mapping, options)`
 
-Returns `{ sql, vars, form }`. `form` is `'SELECT'`, `'ASK'` or `'CONSTRUCT'`. Each variable `v` comes back as two columns: `v` (the lexical form) and `v__t` (`I` for an IRI, `B` for a blank node, `@lang` for a language-tagged string, otherwise the datatype IRI). Throws `Unsupported` for a feature it does not translate. Options: `prefixes`, `baseIRI`.
+Returns `{ sql, vars, columns, form }`. `form` is `'SELECT'`, `'ASK'` or `'CONSTRUCT'`. The variable `vars[i]` comes back as two columns: `columns[i]` (the lexical form) and the same name with `__t` (`I` for an IRI, `B` for a blank node, `@lang` for a language-tagged string, otherwise the datatype IRI). Throws `Unsupported` for a feature it does not translate. The column name is the variable name, except where names would clash (`?a` and `?A`).
+
+Options: `prefixes`, `baseIRI`, and `maxSqlLength` (default 2,000,000): a query that needs more SQL than this throws `Unsupported`.
 
 ## Supported
 
 SELECT, ASK and CONSTRUCT; basic graph patterns, OPTIONAL, UNION, MINUS, FILTER, BIND, VALUES, subqueries, GRAPH and FROM / FROM NAMED; property paths (with recursive CTEs); aggregates and GROUP BY / HAVING; ORDER BY, LIMIT, OFFSET, DISTINCT, REDUCED; EXISTS and NOT EXISTS; the SPARQL 1.1 functions and XPath casts except those listed below.
 
 Not supported: SPARQL Update, DESCRIBE, SERVICE, `SHA384`, `SHA512`.
+
+Decimal arithmetic other than SUM is done in double precision, so results are exact to about 15 digits.
 
 ## Conformance
 
@@ -61,7 +65,8 @@ The tests download the W3C suites (`npm run fetch-tests`) and compare answers as
 npm run fetch-tests
 npm run test:r2rml
 npm run test:sparql            # SPARQL 1.1; `node test/sparql.js sparql10` for 1.0
-node test/differential.js 300 11   # rounds, seed
+npm run test:random -- 300 11  # rounds, seed
+npm run test:security
 ```
 
 The random test builds small tables with nulls, Unicode, numbers of every kind, dates and IRIs that need escaping, an R2RML mapping over them and the same RDF built directly in JavaScript, and checks that both engines give the same answers. It leaves out a few cases where Oxigraph and the specification differ:
@@ -69,8 +74,15 @@ The random test builds small tables with nulls, Unicode, numbers of every kind, 
 - `<a> < <b>` is `false` in Oxigraph, an error in SPARQL.
 - A zero-length path (`*`, `?`) from a constant that is not in the data gives no solution in Oxigraph; the W3C tests expect one.
 - Oxigraph keeps doubles as numbers, so `STR` of `"0.0E0"^^xsd:double` gives `"0"`.
-- An OPTIONAL inside EXISTS that binds an outer variable, where SPARQL 1.1 leaves the meaning open.
+- An OPTIONAL or MINUS inside EXISTS that uses an outer variable, where SPARQL 1.1 leaves the meaning open.
 - MIN and MAX over values of different types, whose order the specification leaves to the implementation.
+
+## Security
+
+- Queries can come from anyone. Text from a query only ever ends up in quoted SQL strings and identifiers, and only a fixed set of SQL functions is used. `npm run test:security` puts hostile text in every place a query can hold text and checks that DuckDB's syntax tree does not change.
+- Mappings cannot. `rr:sqlQuery` and `rr:tableName` are SQL and run as written, so treat a mapping as code.
+- A query can still be expensive to run (a cross join, a long path). Run it with a time limit and a `memory_limit`, on a connection that can only read what the mapping needs.
+- The SQL grows linearly with the query. Queries with brackets nested deeper than 200 or more SQL than `maxSqlLength` are refused with `Unsupported`. Limit the length of the query text yourself.
 
 ## How the SQL is made
 

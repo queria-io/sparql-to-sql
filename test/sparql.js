@@ -154,7 +154,7 @@ for (const dir of manifests) {
         detail = status === 'fail' ? `got ${got}` : '';
       } else {
         const bn = blankNamer(), bn2 = blankNamer();
-        const got = rows.map(r => Object.fromEntries(tr.vars.map(v => [v, toTerm(r[v], r[`${v}__t`], bn)])));
+        const got = rows.map(r => Object.fromEntries(tr.vars.map((v, i) => [v, toTerm(r[tr.columns[i]], r[`${tr.columns[i]}__t`], bn)])));
         const exp = expected.rows.map(r => Object.fromEntries(Object.entries(r).map(([k, v]) => [k, jsonTerm(v, bn2)])));
         // REDUCED may drop any duplicates, so compare the distinct solutions
         const reduced = /\bREDUCED\b/i.test(queryText);

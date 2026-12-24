@@ -16,13 +16,17 @@ export class Unsupported extends Error {}
 const unsupported = what => { throw new Unsupported(what); };
 
 // ---------- SQL helpers ----------
-const lit = s => `'${String(s).replaceAll("'", "''")}'`;
-const qid = s => `"${String(s).replaceAll('"', '""')}"`;
+// a NUL would end the statement early in DuckDB's C API
+const noNul = s => (String(s).includes('\0') ? unsupported('a NUL character') : String(s));
+const lit = s => `'${noNul(s).replaceAll("'", "''")}'`;
+const qid = s => `"${noNul(s).replaceAll('"', '""')}"`;
 const col = (alias, name) => `${alias}.${qid(name)}`;
 const V = v => qid(v), T = v => qid(v + '__t');
 const inList = xs => xs.map(lit).join(', ');
 let aliasCounter = 0;
 let currentCtx;
+let maxSqlLength = Infinity;
+const checkSize = s => (s.length > maxSqlLength ? unsupported(`a query that needs more than ${maxSqlLength} characters of SQL`) : s);
 const fresh = p => `${p}${++aliasCounter}`;
 
 // ---------- mapping ----------
@@ -62,7 +66,8 @@ const LANGUAGE = /^([a-zA-Z]{2,3}|[xXiI])(-[a-zA-Z0-9]{1,8})*$/;
 const ABSOLUTE = /^[A-Za-z][A-Za-z0-9+.-]*:/;
 
 // IRI templates with one column are kept raw (just the column value) until they must be shown or compared
-// with another kind of IRI. Tag 'T<n>' marks a raw value of template n.
+// with another kind of IRI. Tag '<n' marks a raw value of template n ('<' cannot start an IRI or a language tag).
+const isRaw = tag => tag.startsWith('<');
 const RAW = new Map();
 const rawId = (prefix, suffix, type) => {
   const k = [prefix, suffix, type].join('\u0000');
@@ -76,7 +81,7 @@ const rawOf = id => [...RAW.values()].find(r => r.id === id);
 // options.identifiers: how a column reference matches a column name. 'insensitive' (default) ignores case, like DuckDB.
 // 'lower' and 'upper' fold a regular identifier (Name) to lower or upper case and match a delimited one ("Name") exactly,
 // as PostgreSQL (or DuckDB with preserve_identifier_case = false) and SQL:2008 do.
-// options.keys(table) -> column names that identify a row, to skip DISTINCT. options.baseIRI resolves relative IRIs.
+// options.keys(table) -> column names that identify a row and are never NULL (a primary key), to skip DISTINCT. options.baseIRI resolves relative IRIs.
 export const compileMapping = (turtle, { columns = () => undefined, keys = () => null, baseIRI, identifiers = 'insensitive' } = {}) => {
   const quads = new TurtleParser({ baseIRI }).parse(turtle);
   const objs = (s, p) => quads.filter(q => q.subject.equals(s) && q.predicate.value === RR + p).map(q => q.object);
@@ -247,10 +252,11 @@ const lexical = (e, type = 'VARCHAR') => {
 // IRI-safe version of a string (R2RML 7.3): percent-encode ASCII characters other than unreserved ones
 const iriSafe = s => `(CASE WHEN regexp_full_match(${s}, '[A-Za-z0-9._~-]*') THEN ${s} ELSE array_to_string(list_transform(string_split(${s}, ''),
   lambda c: CASE WHEN regexp_full_match(c, '[A-Za-z0-9._~-]') OR ord(c) > 127 THEN c ELSE url_encode(c) END), '') END)`;
+const IRI_CHARS = '[^\\x00-\\x20<>"{}|^`\\\\]*';
 // a column holding an IRI: resolve against the base and reject values that are not IRIs (a data error)
 const checkedIri = (s, base) => {
   const v = base === undefined ? s : `(CASE WHEN regexp_matches(${s}, '^[A-Za-z][A-Za-z0-9+.-]*:') THEN ${s} ELSE ${lit(base)} || ${s} END)`;
-  return `(CASE WHEN ${v} IS NULL OR regexp_full_match(${v}, '[A-Za-z][A-Za-z0-9+.-]*:[^\\x00-\\x20<>"{}|^\`\\\\]*') THEN ${v} ELSE error('data error: not an IRI: ' || ${v}) END)`;
+  return `(CASE WHEN ${v} IS NULL OR regexp_full_match(${v}, '[A-Za-z][A-Za-z0-9+.-]*:${IRI_CHARS}') THEN ${v} ELSE error('data error: not an IRI: ' || ${v}) END)`;
 };
 const templateIri = (s, base) => (base === undefined ? s : `(CASE WHEN regexp_matches(${s}, '^[A-Za-z][A-Za-z0-9+.-]*:') THEN ${s} ELSE ${lit(base)} || ${s} END)`);
 
@@ -263,6 +269,27 @@ const render = (tm, alias) => {
 };
 const columnsOf = tm => (tm.column !== undefined ? [tm.column] : tm.template ? tm.template.filter(p => p.col).map(p => p.col) : []);
 
+// The string whose IRI-safe version is s, or undefined when no string has that version
+const iriSafeJs = s => [...s].map(c => (/[A-Za-z0-9._~-]/.test(c) || c.codePointAt(0) > 127 ? c : '%' + c.charCodeAt(0).toString(16).toUpperCase().padStart(2, '0'))).join('');
+const fromIriSafe = s => { try { const v = decodeURIComponent(s); return iriSafeJs(v) === s ? v : undefined; } catch { return undefined; } };
+
+// The text at each column of a template, taking the first place where each literal part fits, or null.
+// (A regular expression would backtrack: its time grows with a power of the number of columns.)
+const splitByTemplate = (template, s) => {
+  const values = [];
+  let at = 0, open = false;
+  for (const [i, p] of template.entries()) {
+    if (p.str === undefined) { if (open) values.push(''); open = true; continue; }
+    const last = i === template.length - 1;
+    const found = !open ? (s.startsWith(p.str, at) ? at : -1) : last ? (s.endsWith(p.str) ? s.length - p.str.length : -1) : s.indexOf(p.str, at);
+    if (found < at) return null;
+    if (open) values.push(s.slice(at, found));
+    at = found + p.str.length; open = false;
+  }
+  if (open) return [...values, s.slice(at)];
+  return at === s.length ? values : null;
+};
+
 // Constant RDF term vs term map: false (never matches) or a list of SQL conditions
 const matchConstant = (tm, term, alias) => {
   const tag = term.termType === 'NamedNode' ? 'I' : term.language ? '@' + term.language.toLowerCase() : term.datatype?.value ?? X('string');
@@ -272,35 +299,33 @@ const matchConstant = (tm, term, alias) => {
   const eq = (c, v) => (/^VARCHAR/i.test(tm.types?.[c] ?? '') ? `${col(alias, c)} = ${lit(v)}` : `CAST(${col(alias, c)} AS VARCHAR) = ${lit(v)}`);
   if (tm.column !== undefined) return [eq(tm.column, term.value)];
   // invert the template: literal parts must match, column parts become equalities
-  const re = new RegExp('^' + tm.template.map(p => (p.str !== undefined ? p.str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') : '(.*?)')).join('') + '$');
-  const m = re.exec(term.value);
+  const m = splitByTemplate(tm.template, term.value);
   if (!m) return false;
-  const cols = tm.template.filter(p => p.col);
-  const dec = v => (tm.tag === 'I' ? decodeURIComponent(v) : v);
-  return cols.map((p, i) => eq(p.col, dec(m[i + 1])));
+  const values = m.map(v => (tm.tag === 'I' ? fromIriSafe(v) : v));
+  return values.includes(undefined) ? false : tm.template.filter(p => p.col).map((p, i) => eq(p.col, values[i]));
 };
 
 // Show a variable's value as a full term, whatever raw templates it may hold
 const renderRef = (r, tags) => {
-  const raws = [...(tags ?? [])].filter(t => t.startsWith('T'));
+  const raws = [...(tags ?? [])].filter(isRaw);
   if (!raws.length) return r;
   const full = id => { const t = rawOf(Number(id.slice(1))); return `(${lit(t.prefix)} || ${iriSafe(r.v)} || ${lit(t.suffix)})`; };
   const plain = tags.size === raws.length;
   return {
     v: plain && raws.length === 1 ? full(raws[0]) : `(CASE ${r.t} ${raws.map(id => `WHEN ${lit(id)} THEN ${full(id)}`).join(' ')} ELSE ${r.v} END)`,
-    t: `(CASE WHEN ${r.t} LIKE 'T%' THEN 'I' ELSE ${r.t} END)`,
+    t: `(CASE WHEN ${r.t} LIKE '<%' THEN 'I' ELSE ${r.t} END)`,
   };
 };
 const R_TAGS = new Set(['R']);
-const sameRaw = (x, y) => x && y && x.size === 1 && y.size === 1 && [...x][0] === [...y][0] && [...x][0].startsWith('T');
+const sameRaw = (x, y) => x && y && x.size === 1 && y.size === 1 && [...x][0] === [...y][0] && isRaw([...x][0]);
 const tagsOf = (R, v) => R.vars.get(v)?.tags ?? R_TAGS;
 // Raw templates whose IRIs can never be equal: neither prefix starts the other
 const rawDisjoint = (x, y) => { const [p, q] = [rawOf(Number(x.slice(1))).prefix, rawOf(Number(y.slice(1))).prefix]; return !p.startsWith(q) && !q.startsWith(p); };
 // One side holds only raw template Tn and every other term on the other side can never equal such an IRI:
 // the two can be compared on column values after checking the tag. Returns Tn, or null.
 const narrowRaw = (x, y) => {
-  const one = s => (s && s.size === 1 && [...s][0].startsWith('T') ? [...s][0] : null);
-  const fits = (t, s) => [...s].every(u => u === t || (u.startsWith('T') ? rawDisjoint(t, u) : u !== 'I' && u !== 'R'));
+  const one = s => (s && s.size === 1 && isRaw([...s][0]) ? [...s][0] : null);
+  const fits = (t, s) => [...s].every(u => u === t || (isRaw(u) ? rawDisjoint(t, u) : u !== 'I' && u !== 'R'));
   const t = one(x) ?? one(y);
   return t && fits(t, x) && fits(t, y) ? t : null;
 };
@@ -357,7 +382,7 @@ const triplePattern = (allBranches, tp0, graph, dataset, known = new Map()) => {
       conds.push(...c);
     }
     const shown = k => ({ v: render(b[k], aliasOf(k)), t: lit(b[k].tag) });
-    const exprOf = k => (b[k].raw ? { v: `CAST(${col(aliasOf(k), b[k].template.find(p => p.col).col)} AS VARCHAR)`, t: lit('T' + b[k].raw), tag: 'T' + b[k].raw }
+    const exprOf = k => (b[k].raw ? { v: `CAST(${col(aliasOf(k), b[k].template.find(p => p.col).col)} AS VARCHAR)`, t: lit('<' + b[k].raw), tag: '<' + b[k].raw }
       : { ...shown(k), tag: 'R' });
     const binding = new Map();
     for (const k of pos) {
@@ -371,7 +396,7 @@ const triplePattern = (allBranches, tp0, graph, dataset, known = new Map()) => {
     }
     for (const [v, e] of binding) {
       const n = known.get(v);
-      if (n && e.tag !== n && (b[e.k].tag !== 'I' || (e.tag.startsWith('T') && rawDisjoint(e.tag, n)))) return [];
+      if (n && e.tag !== n && (b[e.k].tag !== 'I' || (isRaw(e.tag) && rawDisjoint(e.tag, n)))) return [];
     }
     const notNull = [...columnsOf(b.subject).map(c => col(a, c)), ...columnsOf(b.predicate).map(c => col(a, c)),
       ...(graph ? columnsOf(b.graph).map(c => col(a, c)) : []),
@@ -379,18 +404,34 @@ const triplePattern = (allBranches, tp0, graph, dataset, known = new Map()) => {
     const from = b.object.parentTable
       ? `${b.table} AS ${a} JOIN ${b.object.parentTable} AS ${pa} ON ${b.object.joins.map(j => `${col(a, j.child)} = ${col(pa, j.parent)}`).join(' AND ') || 'true'}`
       : `${b.table} AS ${a}`;
-    const where = [...notNull, ...conds];
+    // a key column is never NULL and an equality already rules NULL out; saying it again only misleads the optimizer's row estimates
+    const implied = [...(b.key ?? []).map(c => `${col(a, c)} IS NOT NULL`), ...conds.map(c => `${/^(?:CAST\()?([cp]\."(?:[^"]|"")*")(?: AS VARCHAR\))? = '/.exec(c)?.[1]} IS NOT NULL`)];
+    const where = [...new Set(notNull)].filter(c => !implied.includes(c)).concat(conds);
     // rows of a table with a known key give distinct triples when the key columns are all in the triple
     const tripleCols = new Set([...columnsOf(b.subject), ...columnsOf(b.predicate), ...(b.object.parentTable ? [] : columnsOf(b.object)), ...(graph ? columnsOf(b.graph) : [])]);
     const unique = !fromDefault && !b.object.parentTable && b.key?.length && b.key.every(c => tripleCols.has(c));
     // variables whose columns hold the whole key: two patterns that agree on one read the same row
-    const keyVars = unique ? [...binding].filter(([, e]) => e.tag.startsWith('T') && b.key.every(c => columnsOf(b[e.k]).includes(c))).map(([v]) => v) : [];
-    used.push({ b, unique, binding, scan: unique && !b.object.parentTable && !graph && !dataset ? { table: b.table, where, keyVars } : null });
+    const keyVars = unique ? [...binding].filter(([, e]) => isRaw(e.tag) && b.key.every(c => columnsOf(b[e.k]).includes(c))).map(([v]) => v) : [];
+    used.push({ b, unique, binding, where, scan: unique && !b.object.parentTable && !graph && !dataset ? { table: b.table, where, keyVars } : null });
     return [`SELECT ${unique ? '' : 'DISTINCT '}${selectList(varsIn, v => [`${binding.get(v).v} AS ${V(v)}`, `${binding.get(v).t} AS ${T(v)}`])} FROM ${from}${where.length ? ' WHERE ' + where.join(' AND ') : ''}`];
   });
   if (!parts.length) return emptyRel(varsIn);
   const allUnique = used.every(u => u.unique) && used.every((u, i) => used.slice(i + 1).every(w => disjointBranches(u.b, w.b)));
   const tags = v => new Set(used.map(u => u.binding.get(v).tag));
+  // a constant subject: read its row once and list the terms of every branch, instead of one read per branch
+  const byTable = Map.groupBy(used.map((u, i) => ({ ...u, i })), u => (u.b.object.parentTable ? `join ${u.i}` : u.b.table));
+  if (tp.subject.termType !== 'Variable' && varsIn.length && byTable.size < used.length) {
+    parts.splice(0, parts.length, ...[...byTable.values()].map(us => {
+      if (us.length === 1) return parts[us[0].i];
+      const common = us[0].where.filter(c => us.every(u => u.where.includes(c)));
+      const items = us.map(u => {
+        const own = u.where.filter(c => !common.includes(c));
+        const row = `struct_pack(${varsIn.flatMap(v => [`${V(v)} := ${u.binding.get(v).v}`, `${T(v)} := ${u.binding.get(v).t}`]).join(', ')})`;
+        return own.length ? `CASE WHEN ${own.join(' AND ')} THEN ${row} END` : row;
+      });
+      return `SELECT ${us.every(u => u.unique) && allUnique ? '' : 'DISTINCT '}${selectList(varsIn, v => [`u.${V(v)} AS ${V(v)}`, `u.${T(v)} AS ${T(v)}`])} FROM (SELECT unnest([${items.join(', ')}]) AS u FROM ${us[0].b.table} AS c${common.length ? ' WHERE ' + common.join(' AND ') : ''}) WHERE u IS NOT NULL`;
+    }));
+  }
   const R = { sql: parts.join(allUnique ? '\nUNION ALL\n' : '\nUNION\n'), vars: new Map(varsIn.map(v => [v, { nullable: false, tags: tags(v) }])) };
   const u = used.length === 1 && used[0].scan;
   return u ? { ...R, scan: { ...u, cols: new Map(varsIn.map(v => [v, used[0].binding.get(v)])) } } : R;
@@ -407,7 +448,7 @@ const mergeScans = (A, B) => {
   // other shared variables must hold the same term
   const eq = shared.filter(v => x.cols.get(v).v !== y.cols.get(v).v || x.cols.get(v).t !== y.cols.get(v).t).map(v => {
     const [p, q] = [x.cols.get(v), y.cols.get(v)];
-    if (p.tag !== q.tag || !p.tag.startsWith('T')) return null;
+    if (p.tag !== q.tag || !isRaw(p.tag)) return null;
     return `${p.v} = ${q.v}`;
   });
   if (eq.includes(null)) return null;
@@ -434,12 +475,13 @@ const merged = (A, B, a, b, rightNullable = false) => {
   // after a left join it keeps the left side's values
   const narrowed = v => both(v) && !A.vars.get(v).nullable && !B.vars.get(v).nullable && !sameRaw(tagsOf(A, v), tagsOf(B, v)) && narrowRaw(tagsOf(A, v), tagsOf(B, v));
   const tags = v => (narrowed(v) ? (rightNullable ? tagsOf(A, v) : new Set([narrowed(v)]))
-    : both(v) ? (sameRaw(tagsOf(A, v), tagsOf(B, v)) ? tagsOf(A, v) : R_TAGS) : A.vars.has(v) ? tagsOf(A, v) : tagsOf(B, v));
+    : both(v) && A.vars.get(v).nullable ? (sameRaw(tagsOf(A, v), tagsOf(B, v)) ? tagsOf(A, v) : R_TAGS) : A.vars.has(v) ? tagsOf(A, v) : tagsOf(B, v));
   for (const [v, i] of A.vars) vars.set(v, { nullable: i.nullable && (!B.vars.has(v) || B.vars.get(v).nullable || rightNullable), tags: tags(v) });
   for (const [v, i] of B.vars) if (!A.vars.has(v)) vars.set(v, { nullable: i.nullable || rightNullable, tags: tags(v) });
   const side = (R, x, v) => ({ v: `${x}.${V(v)}`, t: `${x}.${T(v)}` });
   const ref = v => {
     if (!both(v) || narrowed(v)) return A.vars.has(v) ? side(A, a, v) : side(B, b, v);
+    if (!A.vars.get(v).nullable) return side(A, a, v);
     if (sameRaw(tagsOf(A, v), tagsOf(B, v))) return { v: `COALESCE(${a}.${V(v)}, ${b}.${V(v)})`, t: `COALESCE(${a}.${T(v)}, ${b}.${T(v)})` };
     const [x, y] = [renderRef(side(A, a, v), tagsOf(A, v)), renderRef(side(B, b, v), tagsOf(B, v))];
     return { v: `COALESCE(${x.v}, ${y.v})`, t: `COALESCE(${x.t}, ${y.t})` };
@@ -460,9 +502,24 @@ const join = (A, B, kind = 'JOIN', extra = null) => {
   const shared = [...A.vars.keys()].filter(v => B.vars.has(v));
   const conds = shared.map(v => compatible(a, b, v, A.vars.get(v).nullable || B.vars.get(v).nullable, tagsOf(A, v), tagsOf(B, v)));
   if (extra) conds.push(`(${extra(shown)})`);
+  checkSize(A.sql); checkSize(B.sql);
   return {
     sql: `SELECT ${selectList(vars.keys(), v => [`${ref(v).v} AS ${V(v)}`, `${ref(v).t} AS ${T(v)}`])}\nFROM (${A.sql}) AS ${a} ${kind} (${B.sql}) AS ${b} ON ${conds.join(' AND ') || 'true'}`,
     vars,
+  };
+};
+
+// OPTIONAL { B } with FILTER (!bound(?v)), where only B binds ?v and always does: the rows of A that B does not extend.
+// The filter itself still runs, in case a later pattern binds ?v.
+const unboundVars = e => (e.type !== 'operation' ? [] : e.operator === '&&' ? e.args.flatMap(unboundVars)
+  : e.operator === '!' && e.args[0].type === 'operation' && e.args[0].operator === 'bound' ? [e.args[0].args[0].value] : []);
+const antiJoin = (A, B) => {
+  const a = fresh('l'), b = fresh('r');
+  const conds = [...A.vars.keys()].filter(v => B.vars.has(v)).map(v => compatible(a, b, v, false, tagsOf(A, v), tagsOf(B, v)));
+  const only = [...B.vars.keys()].filter(v => !A.vars.has(v));
+  return {
+    sql: `SELECT ${a}.*, ${only.flatMap(v => [`NULL::VARCHAR AS ${V(v)}`, `NULL::VARCHAR AS ${T(v)}`]).join(', ')}\nFROM (${A.sql}) AS ${a} ANTI JOIN (${B.sql}) AS ${b} ON ${conds.join(' AND ')}`,
+    vars: new Map([...A.vars, ...only.map(v => [v, { nullable: true, tags: R_TAGS }])]),
   };
 };
 
@@ -505,16 +562,16 @@ const extend = (A, v, expr) => {
   const vars = new Map(A.vars); vars.set(v, { nullable: true, tags: R_TAGS });
   return { sql: `SELECT ${a}.*, ${e.v} AS ${V(v)}, ${e.t} AS ${T(v)} FROM (${A.sql}) AS ${a}`, vars };
 };
-const varRef = (A, a, v) => (A.vars.has(v) ? renderRef({ v: `${a}.${V(v)}`, t: `${a}.${T(v)}` }, tagsOf(A, v)) : { v: 'NULL::VARCHAR', t: 'NULL::VARCHAR' });
+// col is the stored column: NULL exactly when the variable is unbound, and one value per term when every term has the same raw template
+const varRef = (A, a, v) => (A.vars.has(v) ? { ...renderRef({ v: `${a}.${V(v)}`, t: `${a}.${T(v)}` }, tagsOf(A, v)), col: `${a}.${V(v)}`, distinct: sameRaw(tagsOf(A, v), tagsOf(A, v)) } : { v: 'NULL::VARCHAR', t: 'NULL::VARCHAR' });
 
 // The column value that raw template Tn turns into this IRI, or undefined
-const iriSafeJs = s => [...s].map(c => (/[A-Za-z0-9._~-]/.test(c) || c.codePointAt(0) > 127 ? c : '%' + c.charCodeAt(0).toString(16).toUpperCase().padStart(2, '0'))).join('');
 const rawValue = (tag, iri) => {
   const { prefix, suffix, type } = rawOf(Number(tag.slice(1)));
   if (!iri.startsWith(prefix) || !iri.endsWith(suffix) || iri.length < prefix.length + suffix.length) return undefined;
   const rest = iri.slice(prefix.length, iri.length - suffix.length);
-  let v; try { v = decodeURIComponent(rest); } catch { return undefined; }
-  if (iriSafeJs(v) !== rest) return undefined;
+  const v = fromIriSafe(rest);
+  if (v === undefined) return undefined;
   const xsd = sqlTypeToXsd(type);
   if (xsd === X('integer') && !(/^-?[0-9]+$/.test(v) && String(BigInt(v)) === v)) return undefined;
   if (xsd === X('date') && !/^[0-9]{4}-[0-9]{2}-[0-9]{2}$/.test(v)) return undefined;
@@ -525,11 +582,11 @@ const rawValue = (tag, iri) => {
 const values = (vals, other = null) => {
   const vars = [...new Set(vals.flatMap(row => Object.keys(row)))].map(k => k.replace(/^\?/, ''));
   if (!vars.length) return { sql: `SELECT 1 AS "_" FROM range(${vals.length})`, vars: new Map() };
-  const at = (row, v) => row['?' + v] ?? row[v];
+  const at = (row, v) => row['?' + v];
   const rawTag = v => {
     const i = other?.vars.get(v);
     const t = i && !i.nullable && i.tags.size === 1 ? [...i.tags][0] : null;
-    return t?.startsWith('T') && vals.every(row => at(row, v)) ? t : null;
+    return t && isRaw(t) && vals.every(row => at(row, v)) ? t : null;
   };
   const raw = new Map(vars.map(v => [v, rawTag(v)]));
   const kept = vals.filter(row => vars.every(v => !raw.get(v) || (at(row, v).termType === 'NamedNode' && rawValue(raw.get(v), at(row, v).value) !== undefined)));
@@ -546,7 +603,16 @@ const values = (vals, other = null) => {
 // compiled expression: { v, t } (a term) or { b } (an SQL boolean)
 const isNumT = t => `${t} IN (${inList(NUMERIC)})`;
 const num = e => (e.n ? e.n : e.b ? `(CASE WHEN ${e.b} THEN 1 ELSE 0 END)` : `(CASE WHEN ${isNumT(e.t)} THEN TRY_CAST(${e.v} AS DOUBLE) END)`);
-const ebv = e => (e.b ? e.b
+// Bind a value once and use it many times in a larger expression. Operators repeat their arguments (a value, its type,
+// its numeric value), so without this the SQL would grow exponentially with the depth of an expression.
+const bind = (value, body) => { const h = fresh('h'); return `list_transform([${value}], lambda ${h}: ${body(h)})[1]`; };
+const LARGE = 1500;
+const sizeOf = e => (e.s ?? e.b ?? e.v + e.t).length;
+// a term as one struct (v, t, n), with a single copy of a large expression
+const structOf = e => (e.s ? e.s : e.b ? bind(e.b, h => structOf(asTerm({ b: h })))
+  : `struct_pack(v := ${e.v}, t := ${e.t}, n := ${e.n ? `CAST(${e.n} AS DOUBLE)` : 'NULL::DOUBLE'})`);
+const fieldsOf = (h, e) => ({ v: `${h}.v`, t: `${h}.t`, ...(e.n ? { n: `${h}.n` } : {}) });
+const ebv = e => (e.b ? e.b : e.s ? bind(e.s, h => ebv(fieldsOf(h, e)))
   : `(CASE WHEN ${e.t} = ${lit(X('boolean'))} THEN ${e.v} IN ('true', '1') WHEN ${isNumT(e.t)} THEN TRY_CAST(${e.v} AS DOUBLE) <> 0 WHEN ${e.t} = ${lit(X('string'))} OR ${e.t} LIKE '@%' THEN length(${e.v}) > 0 END)`);
 const asTerm = e => (e.b ? { v: `(CASE WHEN ${e.b} THEN 'true' WHEN NOT (${e.b}) THEN 'false' END)`, t: `(CASE WHEN (${e.b}) IS NOT NULL THEN ${lit(X('boolean'))} END)` } : e);
 const isStr = e => `(${e.t} = ${lit(X('string'))} OR ${e.t} LIKE '@%')`;
@@ -611,6 +677,15 @@ const xpathRegex = (pattern, flags, patternTerm) => {
 };
 
 const compileExpr = (e, resolve) => {
+  const bound = [];
+  const r = compileTerm(e, resolve, bound);
+  const { h, xs } = bound[0] ?? {};
+  const out = !h ? r : (wrap => (r.b ? { b: wrap(r.b) } : (S => ({ s: S, v: `(${S}).v`, t: `(${S}).t`, ...(r.n ? { n: `(${S}).n` } : {}) }))(wrap(structOf(r)))))(
+    body => `list_transform([struct_pack(${xs.map((x, i) => `a${i} := ${structOf(x)}`).join(', ')})], lambda ${h}: ${body})[1]`);
+  checkSize(out.s ?? out.b ?? out.v);
+  return out;
+};
+const compileTerm = (e, resolve, bound) => {
   if (e.termType === 'Variable') return resolve(e.value);
   if (e.termType === 'NamedNode') return { v: lit(e.value), t: "'I'" };
   if (e.termType === 'Literal') {
@@ -621,7 +696,13 @@ const compileExpr = (e, resolve) => {
   if (e.type === 'aggregate') return resolve(aggKey(e));
   if (e.type !== 'operation' && e.type !== 'functionCall') unsupported(`expression ${e.type}`);
   const op = e.type === 'functionCall' ? e.function.value : e.operator.toLowerCase();
-  const args = () => e.args.map(x => asTerm(compileExpr(x, resolve)));
+  const args = (es = e.args) => {
+    const xs = es.map(x => compileExpr(x, resolve));
+    if (xs.reduce((n, x) => n + sizeOf(x), 0) < LARGE) return xs.map(asTerm);
+    const h = fresh('h');
+    bound.push({ h, xs });
+    return xs.map((x, i) => fieldsOf(`${h}.a${i}`, x));
+  };
   // logical operators take booleans as they are (turning them into terms and back would grow the SQL)
   const conds = () => e.args.map(x => compileExpr(x, resolve));
   switch (op) {
@@ -640,7 +721,7 @@ const compileExpr = (e, resolve) => {
       const t = `(CASE WHEN ${a.t} IN (${inList(INTEGERS)}) THEN ${lit(X('integer'))} WHEN ${isNumT(a.t)} THEN ${a.t} END)`;
       return numTerm(op === 'uplus' ? num(a) : `(- ${num(a)})`, t);
     }
-    case 'bound': return { b: `(${args()[0].v} IS NOT NULL)` };
+    case 'bound': return { b: `(${(r => r.col ?? r.v)(resolve(e.args[0].value))} IS NOT NULL)` };
     case 'isiri': case 'isuri': return { b: `(${args()[0].t} = 'I')` };
     case 'isblank': return { b: `(${args()[0].t} = 'B')` };
     case 'isliteral': { const [a] = args(); return { b: `(${a.t} NOT IN ('I', 'B'))` }; }
@@ -652,7 +733,8 @@ const compileExpr = (e, resolve) => {
       const [a] = args();
       const base = currentCtx.baseIRI;
       const v = base ? `(CASE WHEN regexp_matches(${a.v}, '^[A-Za-z][A-Za-z0-9+.-]*:') THEN ${a.v} ELSE ${lit(base.replace(/[^/]*$/, ''))} || ${a.v} END)` : a.v;
-      return { v, t: `(CASE WHEN ${a.t} = 'I' OR ${a.t} = ${lit(X('string'))} THEN 'I' END)` };
+      // a string with characters that no IRI has is an error
+      return { v, t: `(CASE WHEN ${a.t} = 'I' OR (${a.t} = ${lit(X('string'))} AND regexp_full_match(${a.v}, ${lit(IRI_CHARS)})) THEN 'I' END)` };
     }
     case 'contains': { const [a, b] = args(); return { b: `(CASE WHEN ${compat(a, b)} THEN contains(${a.v}, ${b.v}) END)` }; }
     case 'strstarts': { const [a, b] = args(); return { b: `(CASE WHEN ${compat(a, b)} THEN starts_with(${a.v}, ${b.v}) END)` }; }
@@ -682,7 +764,7 @@ const compileExpr = (e, resolve) => {
     case 'if': { const [c, a, b] = args(); return { v: `(CASE WHEN ${ebv(c)} THEN ${asTerm(a).v} WHEN NOT ${ebv(c)} THEN ${asTerm(b).v} END)`, t: `(CASE WHEN ${ebv(c)} THEN ${asTerm(a).t} WHEN NOT ${ebv(c)} THEN ${asTerm(b).t} END)` }; }
     case 'coalesce': { const xs = args().map(asTerm); if (!xs.length) return { v: 'NULL::VARCHAR', t: 'NULL::VARCHAR' }; return { v: `COALESCE(${xs.map(x => x.v).join(', ')})`, t: `COALESCE(${xs.map(x => `CASE WHEN ${x.v} IS NOT NULL THEN ${x.t} END`).join(', ')})` }; }
     case 'in': case 'notin': {
-      const [a, list] = [compileExpr(e.args[0], resolve), e.args[1].map(x => compileExpr(x, resolve))];
+      const [a, ...list] = args([e.args[0], ...e.args[1]]);
       const any = list.map(x => compare('=', a, x).b).join(' OR ') || 'false';
       return { b: op === 'in' ? `(${any})` : `(NOT (${any}))` };
     }
@@ -709,8 +791,8 @@ const compileExpr = (e, resolve) => {
       const fromString = `(CASE WHEN regexp_matches(${s}, ${lit(valid)}) THEN TRY_CAST(replace(${s}, 'INF', 'Infinity') AS DOUBLE) END)`;
       const n0 = `(CASE WHEN ${isNumT(a.t)} THEN ${num(a)} WHEN ${a.t} = ${lit(X('boolean'))} THEN (CASE WHEN ${a.v} IN ('true', '1') THEN 1 WHEN ${a.v} IN ('false', '0') THEN 0 END) WHEN ${a.t} = ${lit(X('string'))} THEN ${fromString} END)`;
       // NaN and infinities have no integer or decimal value
-      const n = op === X('integer') ? `(CASE WHEN NOT isnan(${n0}) AND NOT isinf(${n0}) THEN trunc(${n0}) END)`
-        : op === X('decimal') ? `(CASE WHEN NOT isnan(${n0}) AND NOT isinf(${n0}) THEN ${n0} END)` : n0;
+      const finite = f => bind(n0, h => `(CASE WHEN isfinite(CAST(${h} AS DOUBLE)) THEN ${f(h)} END)`);
+      const n = op === X('integer') ? finite(h => `trunc(${h})`) : op === X('decimal') ? finite(h => h) : n0;
       // an integer read from a string keeps all its digits
       const exact = op === X('integer') ? `(CASE WHEN (${a.t} = ${lit(X('string'))} OR ${a.t} IN (${inList(INTEGERS)})) AND regexp_matches(${s}, '^[+-]?[0-9]+$') THEN CAST(TRY_CAST(${s} AS HUGEINT) AS VARCHAR) END)` : null;
       const term = numTerm(n, `(CASE WHEN ${n} IS NOT NULL THEN ${lit(op)} END)`);
@@ -737,8 +819,8 @@ const compileExpr = (e, resolve) => {
     case 'encode_for_uri': { const [a] = args(); return strTerm(`url_encode(${a.v})`); }
     case 'langmatches': { const [a, b] = args(); return { b: `(CASE WHEN ${b.v} = '*' THEN ${a.v} <> '' ELSE lower(${a.v}) = lower(${b.v}) OR starts_with(lower(${a.v}), lower(${b.v}) || '-') END)` }; }
     case 'seconds': { const [a] = args(); return numTerm(`(epoch_ms(TRY_CAST(${a.v} AS TIMESTAMP)) % 60000) / 1000.0`, lit(X('decimal'))); }
-    case 'strlang': { const [a, l] = args(); return { v: `(CASE WHEN ${a.t} = ${lit(X('string'))} THEN ${a.v} END)`, t: `(CASE WHEN ${a.t} = ${lit(X('string'))} AND ${isStr(l)} AND ${l.v} <> '' THEN '@' || lower(${l.v}) END)` }; }
-    case 'strdt': { const [a, d] = args(); return { v: `(CASE WHEN ${a.t} = ${lit(X('string'))} THEN ${a.v} END)`, t: `(CASE WHEN ${a.t} = ${lit(X('string'))} AND ${d.t} = 'I' THEN ${d.v} END)` }; }
+    case 'strlang': { const [a, l] = args(); return { v: `(CASE WHEN ${a.t} = ${lit(X('string'))} THEN ${a.v} END)`, t: `(CASE WHEN ${a.t} = ${lit(X('string'))} AND ${isStr(l)} AND regexp_full_match(${l.v}, '[A-Za-z]+(-[A-Za-z0-9]+)*') THEN '@' || lower(${l.v}) END)` }; }
+    case 'strdt': { const [a, d] = args(); return { v: `(CASE WHEN ${a.t} = ${lit(X('string'))} THEN ${a.v} END)`, t: `(CASE WHEN ${a.t} = ${lit(X('string'))} AND ${d.t} = 'I' AND contains(${d.v}, ':') THEN ${d.v} END)` }; }
     case 'uuid': return { v: `('urn:uuid:' || CAST(gen_random_uuid() AS VARCHAR))`, t: "'I'" };
     case 'struuid': return strTerm('CAST(gen_random_uuid() AS VARCHAR)');
     case 'rand': return numTerm('random()', lit(X('double')));
@@ -799,7 +881,7 @@ const aggregateSql = (agg0, resolve) => {
   const x = asTerm(compileExpr(agg.expression, resolve));
   const key = `(${x.v} || '|' || ${x.t})`;
   switch (agg.aggregation.toLowerCase()) {
-    case 'count': return numTerm(`COUNT(${d}${agg.distinct ? key : x.v})`, lit(X('integer')));
+    case 'count': return numTerm(`COUNT(${d}${agg.distinct ? (x.distinct ? x.col : key) : x.col ?? x.v})`, lit(X('integer')));
     case 'sum': {
       const t = `(CASE WHEN COUNT(*) > COUNT(${x.v}) OR NOT COALESCE(bool_and(${isNumT(x.t)}), true) THEN NULL WHEN COUNT(${x.v}) = 0 OR bool_and(${x.t} IN (${inList(INTEGERS)})) THEN ${lit(X('integer'))} WHEN bool_or(${x.t} IN (${inList([X('double'), X('float')])})) THEN ${lit(X('double'))} WHEN bool_and(${isNumT(x.t)}) THEN ${lit(X('decimal'))} END)`;
       // integers and decimals are added exactly
@@ -888,8 +970,9 @@ const zeroLength = (ctx, s, o) => {
 const closure = (ctx, inner, s) => {
   const e = pathPairs(ctx, inner);
   // start from the subject when it is known
-  const seed = s.termType === 'Variable' ? `SELECT * FROM edges` : `SELECT * FROM edges WHERE x = ${lit(s.value)} AND xt = ${lit(termTag(s))}`;
-  return `(WITH RECURSIVE edges AS (${e}), reach(x, xt, y, yt, g, gt) AS (${seed} UNION SELECT r.x, r.xt, e.y, e.yt, e.g, e.gt FROM reach AS r JOIN edges AS e ON r.y = e.x AND r.yt = e.xt AND r.g IS NOT DISTINCT FROM e.g) SELECT * FROM reach)`;
+  const [edges, reach] = [fresh('__edges'), fresh('__reach')];
+  const seed = s.termType === 'Variable' ? `SELECT * FROM ${edges}` : `SELECT * FROM ${edges} WHERE x = ${lit(s.value)} AND xt = ${lit(termTag(s))}`;
+  return `(WITH RECURSIVE ${edges} AS (${e}), ${reach}(x, xt, y, yt, g, gt) AS (${seed} UNION SELECT r.x, r.xt, e.y, e.yt, e.g, e.gt FROM ${reach} AS r JOIN ${edges} AS e ON r.y = e.x AND r.yt = e.xt AND r.g IS NOT DISTINCT FROM e.g) SELECT * FROM ${reach})`;
 };
 const pathRel = (ctx, s, path, o) => {
   if (path.termType === 'NamedNode') return triplePattern(ctx.branches, { subject: s, predicate: path, object: o }, ctx.graph, ctx.dataset);
@@ -963,7 +1046,7 @@ const groupPattern = (ctx, patterns) => {
         const rel = known => p.triples.map(tp => (tp.predicate.type === 'path' ? pathRel(ctx, bn(tp.subject), tp.predicate, bn(tp.object))
           : triplePattern(ctx.branches, { subject: bn(tp.subject), predicate: tp.predicate, object: bn(tp.object) }, ctx.graph, ctx.dataset, known)));
         const first = rel(new Map());
-        const known = new Map(first.flatMap(r => [...r.vars].filter(([, i]) => !i.nullable && i.tags.size === 1 && [...i.tags][0].startsWith('T')).map(([v, i]) => [v, [...i.tags][0]])));
+        const known = new Map(first.flatMap(r => [...r.vars].filter(([, i]) => !i.nullable && i.tags.size === 1 && isRaw([...i.tags][0])).map(([v, i]) => [v, [...i.tags][0]])));
         const rels = known.size ? rel(known) : first;
         // the patterns of a BGP join in any order: first read each row once for the patterns that share it
         const merged = rels.reduce((acc, r) => {
@@ -978,6 +1061,12 @@ const groupPattern = (ctx, patterns) => {
         const inner = p.patterns.filter(x => x.type !== 'filter');
         const innerFilters = p.patterns.filter(x => x.type === 'filter').map(x => x.expression);
         const B = groupPattern(ctx, inner);
+        const shared = [...R.vars.keys()].filter(v => B.vars.has(v));
+        if (!R.unit && !innerFilters.length && shared.length && shared.every(v => !R.vars.get(v).nullable && !B.vars.get(v).nullable)
+          && patterns.some(f => f.type === 'filter' && unboundVars(f.expression).some(v => B.vars.has(v) && !R.vars.has(v) && !B.vars.get(v).nullable))) {
+          R = antiJoin(R, B);
+          break;
+        }
         R = join(R, B, 'LEFT JOIN', innerFilters.length
           ? ref => innerFilters.map(f => ebv(compileExpr(f, v => (B.vars.has(v) || R.vars.has(v) ? ref(v) : outerRef(v))))).join(' AND ')
           : null);
@@ -1003,6 +1092,7 @@ const groupPattern = (ctx, patterns) => {
     }
   }
   currentCtx = ctx;
+  checkSize(R.sql);
   return filters.reduce((acc, f) => filter(acc, f), R);
 };
 
@@ -1081,12 +1171,12 @@ const construct = (ctx, q) => {
     : { v: lit(t.value), t: lit(termTag(t)) });
   const parts = (q.template ?? []).map(tp => {
     const [s0, p0, o0] = [term(tp.subject), term(tp.predicate), term(tp.object)];
-    return `SELECT ${s0.v} AS "s", ${s0.t} AS "s__t", ${p0.v} AS "p", ${p0.t} AS "p__t", ${o0.v} AS "o", ${o0.t} AS "o__t" FROM solutions AS ${a}
+    return `SELECT ${s0.v} AS "s", ${s0.t} AS "s__t", ${p0.v} AS "p", ${p0.t} AS "p__t", ${o0.v} AS "o", ${o0.t} AS "o__t" FROM __solutions AS ${a}
       WHERE ${s0.t} IN ('I', 'B') AND ${p0.t} = 'I' AND ${o0.v} IS NOT NULL AND ${o0.t} IS NOT NULL`;
   });
   // number the solutions once, so that every template triple of a solution sees the same number
-  const sql = parts.length ? `WITH solutions AS MATERIALIZED (${numbered})\n${parts.join('\nUNION\n')}` : `SELECT NULL AS "s", NULL AS "s__t", NULL AS "p", NULL AS "p__t", NULL AS "o", NULL AS "o__t" WHERE false`;
-  return { sql, vars: ['s', 'p', 'o'], form: 'CONSTRUCT' };
+  const sql = parts.length ? `WITH __solutions AS MATERIALIZED (${numbered})\n${parts.join('\nUNION\n')}` : `SELECT NULL AS "s", NULL AS "s__t", NULL AS "p", NULL AS "p__t", NULL AS "o", NULL AS "o__t" WHERE false`;
+  return { sql: checkSize(sql), vars: ['s', 'p', 'o'], form: 'CONSTRUCT' };
 };
 
 // RFC 3986 remove_dot_segments for IRIs resolved by the parser (which keeps ./ and ../)
@@ -1112,36 +1202,84 @@ const normalizeIris = (x, origin) => {
   }
 };
 
+// Column names: DuckDB ignores case (?a and ?A), "<v>__t" holds a type and "__" starts internal names.
+// Variables that would clash get a name with '~', which SPARQL names cannot have; blank node labels become numbers.
+const renameVariables = q => {
+  const names = new Map(), taken = new Set(), labels = new Map(), seen = new Set();
+  const nameOf = v => {
+    if (!names.has(v)) {
+      const clash = v.startsWith('__') || /__t$/i.test(v) || taken.has(v.toLowerCase());
+      names.set(v, clash ? `v~${names.size}` : v);
+      taken.add(v.toLowerCase());
+    }
+    return names.get(v);
+  };
+  const walk = x => {
+    if (!x || typeof x !== 'object' || seen.has(x)) return;
+    seen.add(x);
+    if (x.termType === 'Variable') x.value = nameOf(x.value);
+    else if (x.termType === 'BlankNode') { if (!labels.has(x.value)) labels.set(x.value, `b${labels.size}`); x.value = labels.get(x.value); }
+    for (const [k, y] of Object.entries(x)) {
+      if (k.startsWith('?')) { const n = '?' + nameOf(k.slice(1)); if (n !== k) { delete x[k]; x[n] = y; } }
+      walk(y);
+    }
+  };
+  walk(q);
+  return new Map([...names].map(([v, n]) => [n, v]));
+};
+
 // Entry point: SPARQL text -> { sql, vars, form }
 const DEFAULT_PREFIXES = { xsd: XSD, rdf: 'http://www.w3.org/1999/02/22-rdf-syntax-ns#', rdfs: 'http://www.w3.org/2000/01/rdf-schema#', owl: 'http://www.w3.org/2002/07/owl#' };
 export const mappingPrefixes = turtle => { const p = {}; new TurtleParser().parse(turtle, null, (k, v) => { p[k] = v.value ?? v; }); return p; };
-export const translate = (sparql, branches, { prefixes = {}, baseIRI } = {}) => {
-  aliasCounter = 0; hiddenCounter = 0;
-  const q = new Parser({ skipValidation: true, prefixes: { ...DEFAULT_PREFIXES, ...prefixes }, baseIRI }).parse(sparql);
+// Brackets nested deeper than any hand-written query: the parser's time grows with the square of the depth
+const MAX_DEPTH = 200;
+// counted on the parser's own tokens, so strings, IRIs and comments cannot hide a bracket
+const limitDepth = parser => {
+  const { lexer } = parser;
+  let depth = 0;
+  parser.lexer = Object.create(lexer, { lex: { value() {
+    const token = lexer.lex.call(this);
+    if (['(', '{', '['].includes(this.yytext)) { if (++depth > MAX_DEPTH) unsupported(`brackets nested deeper than ${MAX_DEPTH}`); }
+    else if ([')', '}', ']'].includes(this.yytext)) depth--;
+    return token;
+  } } });
+  return parser;
+};
+// sparqljs fails with a TypeError on a few valid forms, such as { [ ex:p ?o ] . } in a CONSTRUCT template
+const parse = (parser, sparql) => {
+  try { return limitDepth(parser).parse(sparql); } catch (e) { if (e instanceof TypeError) unsupported('syntax the parser cannot read'); throw e; }
+};
+// Running out of stack or string length means the query is too deeply nested, not that something is broken
+export const translate = (...args) => {
+  try { return translateQuery(...args); } catch (e) { if (e instanceof RangeError) unsupported('a query this deeply nested'); throw e; }
+};
+const translateQuery = (sparql, branches, { prefixes = {}, baseIRI, maxSqlLength: limit = 2_000_000 } = {}) => {
+  aliasCounter = 0; hiddenCounter = 0; maxSqlLength = limit;
+  const q = parse(new Parser({ skipValidation: true, prefixes: { ...DEFAULT_PREFIXES, ...prefixes }, baseIRI }), sparql);
   normalizeIris(q, /^[A-Za-z][A-Za-z0-9+.-]*:\/\/[^/?#]*\//.exec(q.base ?? baseIRI ?? '')?.[0]);
+  const names = renameVariables(q);
   const ctx = currentCtx = { branches, baseIRI: q.base ?? baseIRI, dataset: q.from && (q.from.default.length || q.from.named.length) ? { default: q.from.default, named: q.from.named } : undefined };
   if (q.type !== 'query') unsupported('update');
   if (q.queryType === 'ASK') {
     const R = q.values ? join(groupPattern(ctx, q.where), values(q.values)) : groupPattern(ctx, q.where);
-    return { sql: `SELECT EXISTS (${R.sql}) AS "ask"`, vars: [], form: 'ASK' };
+    return { sql: checkSize(`SELECT EXISTS (${R.sql}) AS "ask"`), vars: [], form: 'ASK' };
   }
   if (q.queryType === 'CONSTRUCT') return construct(ctx, q);
   if (q.queryType !== 'SELECT') unsupported(q.queryType);
   const R = selectQuery(ctx, q);
-  return { sql: R.sql, vars: [...R.vars.keys()], form: 'SELECT' };
+  const columns = [...R.vars.keys()];
+  return { sql: checkSize(R.sql), vars: columns.map(c => names.get(c) ?? c), columns, form: 'SELECT' };
 };
 
 // SQL rows -> SPARQL JSON results
-export const toSparqlJson = ({ vars, form }, rows) => (form === 'ASK'
+export const toSparqlJson = ({ vars, columns = vars, form }, rows) => (form === 'ASK'
   ? { head: {}, boolean: Boolean(rows[0]?.ask) }
   : {
     head: { vars },
     results: {
-      bindings: rows.map(r => Object.fromEntries(vars.filter(v => r[v] != null).map(v => {
-        const t = r[v + '__t'];
-        return [v, t === 'I' ? { type: 'uri', value: r[v] } : t === 'B' ? { type: 'bnode', value: r[v] }
-          : t?.startsWith('@') ? { type: 'literal', value: r[v], 'xml:lang': t.slice(1) }
-          : { type: 'literal', value: r[v], ...(t === X('string') ? {} : { datatype: t }) }];
-      }))),
+      bindings: rows.map(r => Object.fromEntries(vars.map((v, i) => [v, r[columns[i]], r[columns[i] + '__t']]).filter(([, value]) => value != null)
+        .map(([v, value, t]) => [v, t === 'I' ? { type: 'uri', value } : t === 'B' ? { type: 'bnode', value }
+          : t?.startsWith('@') ? { type: 'literal', value, 'xml:lang': t.slice(1) }
+          : { type: 'literal', value, ...(t === X('string') ? {} : { datatype: t }) }]))),
     },
   });
