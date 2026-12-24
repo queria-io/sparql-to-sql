@@ -56,6 +56,8 @@ const canonicalNumber = (v, dt) => {
       const m = /^([+-]?)(\d*)(?:\.(\d*))?$/.exec(v.trim());
       if (!m) return v;
       const int = m[2].replace(/^0+(?=\d)/, '') || '0', frac = (m[3] ?? '').replace(/0+$/, '') || '0';
+      // division and AVG are computed as doubles, so a long fraction is compared to 15 significant digits
+      if (frac.length > 12) return String(Number(Number(v).toPrecision(15)));
       return `${m[1] === '-' && (int !== '0' || frac !== '0') ? '-' : ''}${int}.${frac}`;
     }
     if (dt === XSD + 'double' || dt === XSD + 'float') {
@@ -70,12 +72,12 @@ const normal = t => (t?.termType === 'Literal' && [XSD + 'integer', XSD + 'decim
   ? literal(canonicalNumber(t.value, t.datatype.value), t.datatype) : t);
 
 // solutions -> canonical N-Quads lines (each solution is a blank node with one triple per bound variable)
-export const solutions = async rows => {
+export const solutions = async (rows, weak = false) => {
   // without blank nodes in the values, each solution is its own sorted line: no canonicalization needed
   // (which gets very slow for thousands of solutions that look alike)
   // Past a few hundred solutions with blank nodes, canonicalization takes minutes: compare with every blank node
   // replaced by the same token (a weaker check, which still catches missing, extra and wrong values)
-  const big = rows.length > 300;
+  const big = weak || rows.length > 300;
   if (big || !rows.some(r => Object.values(r).some(t => t?.termType === 'BlankNode'))) {
     rows = big ? rows.map(r => Object.fromEntries(Object.entries(r).map(([k, t]) => [k, t?.termType === 'BlankNode' ? blankNode('b') : t]))) : rows;
     return rows.map(r => Object.entries(r).filter(([, t]) => t).map(([k, t]) => `${k}=${nquads([quad(blankNode('s'), namedNode('urn:v'), normal(t))]).trim()}`).sort().join(' ')).sort();

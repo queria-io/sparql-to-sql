@@ -113,14 +113,15 @@ const expr = (d = 0) => {
   // no negation: Oxigraph makes < on IRIs false where the spec makes it an error, which only shows under !
   return leaf();
 };
-// No OPTIONAL inside EXISTS: SPARQL 1.1 substitutes the outer solution into the pattern, which leaves open what an
-// OPTIONAL there means for an outer variable (an open issue of the spec); Oxigraph and this library differ there.
+// No OPTIONAL or MINUS inside EXISTS: SPARQL 1.1 substitutes the outer solution into the pattern, which leaves open what
+// they mean there for an outer variable (an open issue of the spec); Oxigraph and this library differ there.
 const group = (d = 0, inExists = false) => {
   const parts = Array.from({ length: 1 + Math.floor(rnd() * 3) }, triple);
   if (d < 2 && !inExists && chance(0.35)) parts.push(`OPTIONAL { ${group(d + 1)} }`);
   if (d < 2 && chance(0.15)) parts.push(`{ ${group(d + 1, inExists)} } UNION { ${group(d + 1, inExists)} }`);
-  if (d < 2 && chance(0.1)) parts.push(`MINUS { ${group(d + 1, inExists)} }`);
+  if (d < 2 && !inExists && chance(0.1)) parts.push(`MINUS { ${group(d + 1, inExists)} }`);
   if (d < 2 && chance(0.1)) parts.push(`FILTER ${pick(['EXISTS', 'NOT EXISTS'])} { ${group(d + 1, true)} }`);
+  if (chance(0.15)) parts.push(`FILTER (!bound(${pick(VARS)}))`);
   if (chance(0.35)) parts.push(`FILTER (${expr()})`);
   if (chance(0.15)) parts.push(`BIND (${pick(['STR(?a)', '?x + 1', 'LCASE(?b)', 'CONCAT(STR(?a), "-")', 'ABS(?y)', 'DATATYPE(?c)'])} AS ?z${d})`);
   return parts.join(' ');
@@ -179,7 +180,9 @@ for (let round = 0; round < rounds; round++) {
     const plain = t => (t?.termType === 'Literal' && t.datatype.value === XSD + 'string' ? literal(t.value.replace(/-?\d\.\d+E-?\d+/g, m => String(Number(m)))) : t);
     const ours = got.map(r => Object.fromEntries(tr.vars.map(v => [v, plain(toTerm(r[v], r[`${v}__t`], bn))])));
     const theirs = [...expected].map(b => Object.fromEntries([...b.keys()].map(k => [k, plain((t => (t.termType === 'BlankNode' ? blankNode(bn2(t.value)) : t))(fromOx(b.get(k))))])));
-    const [g, e] = [await solutions(ours), await solutions(theirs)];
+    // canonicalization gives up on some answers with many look-alike blank nodes: both sides then get the weaker comparison
+    const both = weak => Promise.all([solutions(ours, weak), solutions(theirs, weak)]);
+    const [g, e] = await both(false).catch(() => both(true));
     if (g.length !== e.length || g.some((x, j) => x !== e[j])) failures.push({ round, q, got: ours.length, expected: theirs.length, missing: e.filter(x => !g.includes(x)).slice(0, 3), extra: g.filter(x => !e.includes(x)).slice(0, 3) });
   }
 }
