@@ -235,13 +235,14 @@ export const saturate = (branches, ontologyTurtle) => {
 
 // ---------- term maps -> SQL ----------
 // natural RDF lexical form of a SQL value (R2RML 10.2), from its SQL type
+// (a column called m would win over a lambda parameter m in m.int, so parameters read as structs start with __)
 const canonicalDouble = s => `(CASE WHEN ${s} IS NULL THEN NULL ELSE list_transform([${s}], lambda s:
-  list_transform([regexp_extract(s, '^(-?)([0-9]*)\\.?([0-9]*)(?:e([-+]?[0-9]+))?$', ['sign', 'int', 'frac', 'exp'])], lambda m:
-  list_transform([ltrim(m.int || m.frac, '0')], lambda d:
+  list_transform([regexp_extract(s, '^(-?)([0-9]*)\\.?([0-9]*)(?:e([-+]?[0-9]+))?$', ['sign', 'int', 'frac', 'exp'])], lambda __m:
+  list_transform([ltrim(__m.int || __m.frac, '0')], lambda d:
   CASE WHEN rtrim(d, '0') = '' THEN '0.0E0'
     WHEN s IN ('inf', 'Infinity') THEN 'INF' WHEN s IN ('-inf', '-Infinity') THEN '-INF' WHEN s ILIKE 'nan' THEN 'NaN'
-    ELSE m.sign || left(rtrim(d, '0'), 1) || '.' || coalesce(nullif(substr(rtrim(d, '0'), 2), ''), '0') || 'E'
-      || CAST(coalesce(TRY_CAST(nullif(m.exp, '') AS INTEGER), 0) + length(m.int) - 1 - (length(m.int || m.frac) - length(d)) AS VARCHAR) END
+    ELSE __m.sign || left(rtrim(d, '0'), 1) || '.' || coalesce(nullif(substr(rtrim(d, '0'), 2), ''), '0') || 'E'
+      || CAST(coalesce(TRY_CAST(nullif(__m.exp, '') AS INTEGER), 0) + length(__m.int) - 1 - (length(__m.int || __m.frac) - length(d)) AS VARCHAR) END
   )[1])[1])[1] END)`;
 const canonicalDecimal = s => `(CASE WHEN ${s} LIKE '%.%' THEN regexp_replace(rtrim(${s}, '0'), '\\.$', '.0') ELSE ${s} END)`;
 const lexical = (e, type = 'VARCHAR') => {
@@ -290,17 +291,28 @@ const splitByTemplate = (template, s) => {
   return at === s.length ? values : null;
 };
 
+// Whether a term can be split into column values in one way only: between two columns there must be a character
+// that an IRI-safe value never has ("{a}/{b}", but not "{a}-{b}")
+const separable = tm => {
+  const at = tm.template.flatMap((p, i) => (p.str === undefined ? [i] : []));
+  return at.slice(1).every((i, k) => tm.tag === 'I' && tm.template.slice(at[k] + 1, i).some(p => /[^A-Za-z0-9._~%\x80-\uffff-]/.test(p.str)));
+};
+
 // Constant RDF term vs term map: false (never matches) or a list of SQL conditions
 const matchConstant = (tm, term, alias) => {
   const tag = term.termType === 'NamedNode' ? 'I' : term.language ? '@' + term.language.toLowerCase() : term.datatype?.value ?? X('string');
   if (tag !== tm.tag) return false;
   if (tm.constant !== undefined) return tm.constant === term.value ? [] : false;
   // compare the column itself when it is text, so Parquet statistics can skip row groups
-  const eq = (c, v) => (/^VARCHAR/i.test(tm.types?.[c] ?? '') ? `${col(alias, c)} = ${lit(v)}` : `CAST(${col(alias, c)} AS VARCHAR) = ${lit(v)}`);
-  if (tm.column !== undefined) return [eq(tm.column, term.value)];
+  // (sparqljs reads 2.5E0 as "2.5e0"; a SQL double is always written with E)
+  const spelled = (c, v) => (sqlTypeToXsd(tm.types?.[c] ?? 'VARCHAR') === X('double') ? v.replace('e', 'E') : v);
+  const eq = (c, v) => (/^VARCHAR/i.test(tm.types?.[c] ?? '') ? `${col(alias, c)} = ${lit(v)}` : `${lexical(col(alias, c), tm.types?.[c])} = ${lit(spelled(c, v))}`);
+  if (tm.column !== undefined) return [tm.base === undefined ? eq(tm.column, term.value) : `${templateIri(lexical(col(alias, tm.column), tm.types[tm.column]), tm.base)} = ${lit(term.value)}`];
+  if (tm.base !== undefined) return [`${render(tm, alias)} = ${lit(term.value)}`];
   // invert the template: literal parts must match, column parts become equalities
   const m = splitByTemplate(tm.template, term.value);
   if (!m) return false;
+  if (!separable(tm)) return [`${render(tm, alias)} = ${lit(term.value)}`];
   const values = m.map(v => (tm.tag === 'I' ? fromIriSafe(v) : v));
   return values.includes(undefined) ? false : tm.template.filter(p => p.col).map((p, i) => eq(p.col, values[i]));
 };
@@ -605,7 +617,7 @@ const isNumT = t => `${t} IN (${inList(NUMERIC)})`;
 const num = e => (e.n ? e.n : e.b ? `(CASE WHEN ${e.b} THEN 1 ELSE 0 END)` : `(CASE WHEN ${isNumT(e.t)} THEN TRY_CAST(${e.v} AS DOUBLE) END)`);
 // Bind a value once and use it many times in a larger expression. Operators repeat their arguments (a value, its type,
 // its numeric value), so without this the SQL would grow exponentially with the depth of an expression.
-const bind = (value, body) => { const h = fresh('h'); return `list_transform([${value}], lambda ${h}: ${body(h)})[1]`; };
+const bind = (value, body) => { const h = fresh('__h'); return `list_transform([${value}], lambda ${h}: ${body(h)})[1]`; };
 const LARGE = 1500;
 const sizeOf = e => (e.s ?? e.b ?? e.v + e.t).length;
 // a term as one struct (v, t, n), with a single copy of a large expression
@@ -699,7 +711,7 @@ const compileTerm = (e, resolve, bound) => {
   const args = (es = e.args) => {
     const xs = es.map(x => compileExpr(x, resolve));
     if (xs.reduce((n, x) => n + sizeOf(x), 0) < LARGE) return xs.map(asTerm);
-    const h = fresh('h');
+    const h = fresh('__h');
     bound.push({ h, xs });
     return xs.map((x, i) => fieldsOf(`${h}.a${i}`, x));
   };

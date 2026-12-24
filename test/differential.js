@@ -26,11 +26,13 @@ const CITIES = ['Tokyo', 'New York', '京都市', 'a/b', 'Osaka', '50%'];
 const SCORES = [0, 1.5, -2.25, 1e10, 0.1, 3, 100, -0.5];
 const DATES = ['2024-01-31', '1999-12-31', '2026-12-24', '2000-02-29'];
 
+const TIMES = ['2024-01-31 10:20:30', '1999-12-31 23:59:59'];
+
 const makeRows = () => {
   const n = 2 + Math.floor(rnd() * 7);
   const person = Array.from({ length: n }, (_, i) => ({
     id: i + 1, name: maybeNull(pick(NAMES)), age: maybeNull(Math.floor(rnd() * 90) - 5), score: maybeNull(pick(SCORES)),
-    city: maybeNull(pick(CITIES)), born: maybeNull(pick(DATES)), active: maybeNull(chance(0.5)), nick: maybeNull(pick(NAMES), 0.5),
+    city: maybeNull(pick(CITIES)), born: maybeNull(pick(DATES)), active: maybeNull(chance(0.5)), nick: maybeNull(pick(NAMES), 0.5), seen: maybeNull(pick(TIMES)),
   }));
   const knows = Array.from({ length: Math.floor(rnd() * 2 * n) }, () => ({ a: 1 + Math.floor(rnd() * n), b: 1 + Math.floor(rnd() * n) }));
   return { person, knows };
@@ -38,8 +40,8 @@ const makeRows = () => {
 
 const sql = v => (v === null ? 'NULL' : typeof v === 'string' ? `'${v.replaceAll("'", "''")}'` : typeof v === 'boolean' ? String(v) : String(v));
 const createTables = async (db, { person, knows }) => {
-  await db.run('CREATE TABLE person (id INTEGER, name VARCHAR, age INTEGER, score DOUBLE, city VARCHAR, born DATE, active BOOLEAN, nick VARCHAR)');
-  await db.run(`INSERT INTO person VALUES ${person.map(p => `(${[p.id, p.name, p.age, p.score, p.city, p.born, p.active, p.nick].map(sql).join(', ')})`).join(', ')}`);
+  await db.run('CREATE TABLE person (id INTEGER, name VARCHAR, age INTEGER, score DOUBLE, city VARCHAR, born DATE, active BOOLEAN, nick VARCHAR, seen TIMESTAMP)');
+  await db.run(`INSERT INTO person VALUES ${person.map(p => `(${[p.id, p.name, p.age, p.score, p.city, p.born, p.active, p.nick, p.seen].map(sql).join(', ')})`).join(', ')}`);
   await db.run('CREATE TABLE knows (a INTEGER, b INTEGER)');
   if (knows.length) await db.run(`INSERT INTO knows VALUES ${knows.map(k => `(${k.a}, ${k.b})`).join(', ')}`);
 };
@@ -55,6 +57,8 @@ const MAPPING = `@prefix rr: <http://www.w3.org/ns/r2rml#> .
     [ rr:predicate ex:born; rr:objectMap [ rr:column "born" ] ],
     [ rr:predicate ex:active; rr:objectMap [ rr:column "active" ] ],
     [ rr:predicate ex:nick; rr:objectMap [ rr:column "nick"; rr:language "en" ] ],
+    [ rr:predicate ex:seen; rr:objectMap [ rr:column "seen" ] ],
+    [ rr:predicate ex:pair; rr:objectMap [ rr:template "${EX}pair/{city}-{age}" ] ],
     [ rr:predicate ex:tag; rr:objectMap [ rr:template "t{id}"; rr:termType rr:BlankNode ] ].
 <#K> rr:logicalTable [ rr:tableName "knows" ];
   rr:subjectMap [ rr:template "${EX}person/{a}" ];
@@ -81,6 +85,8 @@ const quadsOf = ({ person, knows }) => {
       r.born !== null && quad(P(r.id), p('born'), typed(r.born, 'date')),
       r.active !== null && quad(P(r.id), p('active'), typed(String(r.active), 'boolean')),
       r.nick !== null && quad(P(r.id), p('nick'), literal(r.nick, 'en')),
+      r.seen !== null && quad(P(r.id), p('seen'), typed(r.seen.replace(' ', 'T'), 'dateTime')),
+      r.city !== null && r.age !== null && quad(P(r.id), p('pair'), namedNode(`${EX}pair/${iriSafe(r.city)}-${r.age}`)),
       quad(P(r.id), p('tag'), blankNode(`t${r.id}`)),
     ].filter(Boolean)),
     ...knows.map(k => quad(P(k.a), p('knows'), P(k.b))),
@@ -89,14 +95,17 @@ const quadsOf = ({ person, knows }) => {
 
 // ---------- queries ----------
 const VARS = ['?a', '?b', '?c', '?x', '?y'];
-const PREDS = ['ex:name', 'ex:age', 'ex:score', 'ex:city', 'ex:born', 'ex:active', 'ex:nick', 'ex:knows', 'ex:tag', 'a'];
+const PREDS = ['ex:name', 'ex:age', 'ex:score', 'ex:city', 'ex:born', 'ex:active', 'ex:nick', 'ex:knows', 'ex:tag', 'ex:seen', 'ex:pair', 'a'];
 const term = role => (chance(0.8) ? pick(VARS) : role === 's' ? `<${EX}person/${1 + Math.floor(rnd() * 4)}>`
   : pick(['"Alice"', '3', '"東京"@en', `<${EX}person/2>`, 'ex:Person', '"2024-01-31"^^xsd:date', 'true']));
+// constants that a column of this predicate can hold (chosen from the data, so that they often match)
+let CONSTANTS = {};
+const setConstants = quads => { CONSTANTS = Object.fromEntries(['score', 'seen', 'pair', 'city'].map(n => [`ex:${n}`, quads.filter(q => q.predicate.value === EX + n).map(q => (q.object.termType === 'NamedNode' ? `<${q.object.value}>` : `"${q.object.value}"^^<${q.object.datatype.value}>`))])); };
 // Oxigraph gives no zero-length match for a constant end of a path (the spec gives one), so * and + paths end in variables
 const triple = () => {
   const p = chance(0.1) ? pick(['ex:knows+', 'ex:knows*', '^ex:knows', 'ex:knows/ex:name', '(ex:name|ex:nick)']) : pick(PREDS);
   // Oxigraph also gives no zero-length match for a constant that is not in the data (the W3C tests expect one)
-  const o = p === 'a' ? (chance(0.7) ? 'ex:Person' : pick(VARS)) : /[*+]/.test(p) ? pick(VARS) : term('o');
+  const o = p === 'a' ? (chance(0.7) ? 'ex:Person' : pick(VARS)) : /[*+]/.test(p) ? pick(VARS) : CONSTANTS[p]?.length && chance(0.25) ? pick(CONSTANTS[p]) : term('o');
   return `${/[*+]/.test(p) ? pick(VARS) : term('s')} ${p} ${o} .`;
 };
 const expr = (d = 0) => {
@@ -156,7 +165,9 @@ for (let round = 0; round < rounds; round++) {
   await createTables(db, rows);
   const branches = compileMapping(MAPPING, { columns: await tableColumns(db, MAPPING), keys: t => (t === 'person' ? ['id'] : null) });
   const store = new oxigraph.Store();
-  store.load(nquads(quadsOf(rows)), { format: 'application/n-quads' });
+const quads = quadsOf(rows);
+  setConstants(quads);
+  store.load(nquads(quads), { format: 'application/n-quads' });
   for (let i = 0; i < 20; i++) {
     const q = process.env.QUERY ?? query();
     total++;
