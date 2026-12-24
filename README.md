@@ -1,0 +1,81 @@
+# sparql-to-sql
+
+Translate SPARQL queries into SQL over tables described by an [R2RML](https://www.w3.org/TR/r2rml/) mapping. The RDF is never materialized: the query runs on the tables as they are.
+
+- Pure JavaScript (two dependencies: `sparqljs` and `n3`). Runs in Node, browsers and Cloudflare Workers.
+- The SQL targets [DuckDB](https://duckdb.org/), so it works on Parquet files, local or over HTTP, including DuckDB-WASM in the browser.
+- Checked against the W3C test suites for R2RML, SPARQL 1.0 and SPARQL 1.1, and against [Oxigraph](https://github.com/oxigraph/oxigraph) on random queries.
+
+## Usage
+
+```js
+import { compileMapping, translate, toSparqlJson } from '@queria-io/sparql-to-sql';
+
+const mapping = compileMapping(r2rmlTurtle, {
+  columns: table => columnsOf(table), // [{ name, type }] with DuckDB types
+  keys: table => keysOf(table),       // columns that identify a row, or null
+});
+
+const query = translate('SELECT ?name WHERE { ?c <https://schema.org/legalName> ?name } LIMIT 10', mapping);
+const rows = (await connection.runAndReadAll(query.sql)).getRowObjectsJson();
+const results = toSparqlJson(query, rows); // SPARQL 1.1 Query Results JSON
+```
+
+### `compileMapping(turtle, options)`
+
+Reads an R2RML mapping (Turtle) and checks it. Throws `MappingError` for a mapping that does not conform to R2RML.
+
+| Option | Description |
+| --- | --- |
+| `columns(table)` | The columns of a table or `rr:sqlQuery`, as `[{ name, type }]`. Used to check column references and to choose the datatype of literals. |
+| `keys(table)` | Columns that identify a row. Optional. With keys, the SQL skips `DISTINCT` where rows are already distinct and reads a row once for patterns that share its subject. |
+| `baseIRI` | Base IRI for relative IRIs made by templates and columns. |
+| `identifiers` | How a column reference matches a column name: `'insensitive'` (default, as DuckDB), `'lower'` or `'upper'` (SQL standard folding of unquoted names). |
+
+`mappingTables(turtle)` lists the tables and queries a mapping reads, so that `columns` can be built with `DESCRIBE`.
+
+`saturate(mapping, ontologyTurtle)` adds RDFS entailment (`rdfs:subClassOf`, `rdfs:subPropertyOf`, `rdfs:domain`, `rdfs:range`) by rewriting the mapping.
+
+### `translate(sparql, mapping, options)`
+
+Returns `{ sql, vars, form }`. `form` is `'SELECT'`, `'ASK'` or `'CONSTRUCT'`. Each variable `v` comes back as two columns: `v` (the lexical form) and `v__t` (`I` for an IRI, `B` for a blank node, `@lang` for a language-tagged string, otherwise the datatype IRI). Throws `Unsupported` for a feature it does not translate. Options: `prefixes`, `baseIRI`.
+
+## Supported
+
+SELECT, ASK and CONSTRUCT; basic graph patterns, OPTIONAL, UNION, MINUS, FILTER, BIND, VALUES, subqueries, GRAPH and FROM / FROM NAMED; property paths (with recursive CTEs); aggregates and GROUP BY / HAVING; ORDER BY, LIMIT, OFFSET, DISTINCT, REDUCED; EXISTS and NOT EXISTS; the SPARQL 1.1 functions and XPath casts except those listed below.
+
+Not supported: SPARQL Update, DESCRIBE, SERVICE, `SHA384`, `SHA512`.
+
+## Conformance
+
+The tests download the W3C suites (`npm run fetch-tests`) and compare answers as multisets of solutions, with blank nodes compared up to renaming.
+
+| Suite | Result | Not passing |
+| --- | --- | --- |
+| R2RML test cases | 62 / 63 | TC0018a: `CHAR(n)` padding (DuckDB has no fixed-length strings) |
+| SPARQL 1.1 query tests | 237 / 242 | `SHA384` and `SHA512` (4, not in DuckDB), `BNODE(str)` (1) |
+| SPARQL 1.0 query tests | 283 / 285 | Term 8 (`+5` is read as `5` by the parser), construct-reification-1 (parser error on `[ ... ] .` in a template) |
+| Random queries against Oxigraph | 9,000 / 9,000 | see below |
+
+```bash
+npm run fetch-tests
+npm run test:r2rml
+npm run test:sparql            # SPARQL 1.1; `node test/sparql.js sparql10` for 1.0
+node test/differential.js 300 11   # rounds, seed
+```
+
+The random test builds small tables with nulls, Unicode, numbers of every kind, dates and IRIs that need escaping, an R2RML mapping over them and the same RDF built directly in JavaScript, and checks that both engines give the same answers. It leaves out a few cases where Oxigraph and the specification differ:
+
+- `<a> < <b>` is `false` in Oxigraph, an error in SPARQL.
+- A zero-length path (`*`, `?`) from a constant that is not in the data gives no solution in Oxigraph; the W3C tests expect one.
+- Oxigraph keeps doubles as numbers, so `STR` of `"0.0E0"^^xsd:double` gives `"0"`.
+- An OPTIONAL inside EXISTS that binds an outer variable, where SPARQL 1.1 leaves the meaning open.
+- MIN and MAX over values of different types, whose order the specification leaves to the implementation.
+
+## How the SQL is made
+
+Each triple pattern becomes a union of the mapping's term maps that can match it. IRIs built from a one-column template are kept as the column value until they must be shown, so joins between patterns compare columns and DuckDB can use Parquet statistics for constants. Patterns on the same subject and table are read from one scan when the table has a key.
+
+## License
+
+MIT

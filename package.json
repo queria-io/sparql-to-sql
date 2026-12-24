@@ -1,0 +1,28 @@
+{
+  "name": "@queria-io/sparql-to-sql",
+  "version": "0.0.0",
+  "description": "Translate SPARQL queries to SQL over R2RML mappings. Pure JavaScript, runs in Workers, browsers and Node",
+  "license": "MIT",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.js"
+  },
+  "files": [
+    "src"
+  ],
+  "scripts": {
+    "fetch-tests": "node scripts/fetch-w3c-tests.js",
+    "test:r2rml": "node test/r2rml.js",
+    "test:sparql": "node test/sparql.js"
+  },
+  "dependencies": {
+    "n3": "^2.13.12",
+    "sparqljs": "^3.7.4"
+  },
+  "devDependencies": {
+    "@duckdb/node-api": "^2.0.1-r.2",
+    "oxigraph": "^0.5.14",
+    "rdf-canonize": "^4.0.1",
+    "rdfxml-streaming-parser": "^3.3.1"
+  }
+}
