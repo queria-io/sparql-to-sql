@@ -7,16 +7,19 @@ import path from 'node:path';
 import { Parser, DataFactory } from 'n3';
 import { RdfXmlParser } from 'rdfxml-streaming-parser';
 import { compileMapping, translate, Unsupported } from '../src/index.js';
+import * as engine from 'squirreling';
+import { run } from '../src/squirreling.js';
 import { openDb, tableColumns, toTerm, blankNamer, nquads, canonical, solutions } from './harness.js';
 
-// node test/sparql.js [sparql11|sparql10] [name filter]
+// node test/sparql.js [sparql11|sparql10] [squirreling] [name filter]
+const dialect = process.argv.includes('squirreling') ? 'squirreling' : 'duckdb';
 const suite = ['sparql10', 'sparql11'].includes(process.argv[2]) ? process.argv[2] : 'sparql11';
 const root = path.resolve(import.meta.dirname, 'w3c/rdf-tests/sparql', suite);
 const WEB = `https://w3c.github.io/rdf-tests/sparql/${suite}/`;
 const MF = 'http://www.w3.org/2001/sw/DataAccess/tests/test-manifest#', QT = 'http://www.w3.org/2001/sw/DataAccess/tests/test-query#';
 const RDF = 'http://www.w3.org/1999/02/22-rdf-syntax-ns#', XSD_STRING = 'http://www.w3.org/2001/XMLSchema#string';
 const { namedNode, blankNode, literal, quad } = DataFactory;
-const only = process.argv.slice(2).find(a => !['sparql10', 'sparql11'].includes(a));
+const only = process.argv.slice(2).find(a => !['sparql10', 'sparql11', 'squirreling'].includes(a));
 
 const fileOf = iri => path.join(root, iri.slice(WEB.length));
 const parseRdf = async (iri, prefix) => {
@@ -47,7 +50,7 @@ const shapeOf = (q, graph) => {
   const obj = o.termType === 'Literal' ? (o.language ? `@${o.language}` : `^${o.datatype.value}`) : o.termType;
   return JSON.stringify([q.subject.termType, obj, Boolean(graph)]);
 };
-const load = async (db, graphs) => {
+const load = async (db, graphs, tables) => {
   const shapes = new Map();
   for (const { quads, graph } of graphs) for (const q of quads) {
     const k = shapeOf(q, graph);
@@ -61,6 +64,7 @@ const load = async (db, graphs) => {
     const t = `t${++i}`;
     await db.run(`CREATE TABLE ${t} (s VARCHAR, p VARCHAR, o VARCHAR, g VARCHAR)`);
     await db.run(`INSERT INTO ${t} VALUES ${rows.map(r => `(${r.map(v => (v === null ? 'NULL' : sqlLit(v))).join(', ')})`).join(', ')}`);
+    tables[t] = rows.map(([s, p, o, g]) => ({ s, p, o, g }));
     const termType = kind => ({ NamedNode: 'rr:IRI', BlankNode: 'rr:BlankNode' }[kind]);
     const om = obj.startsWith('@') ? `rr:column "o"; rr:language "${obj.slice(1)}"`
       : obj.startsWith('^') ? `rr:column "o"; rr:datatype <${obj.slice(1)}>` : `rr:column "o"; rr:termType ${termType(obj)}`;
@@ -134,10 +138,11 @@ for (const dir of manifests) {
         ...await Promise.all(vals(action, QT + 'graphData').map(async (g, i) => ({ quads: await parseRdf(g.value, `g${i}`), graph: g.value }))),
       ];
       const db = await openDb();
-      const mapping = await load(db, graphs);
+      const tables = {};
+      const mapping = await load(db, graphs, tables);
       const branches = compileMapping(mapping, { columns: await tableColumns(db, mapping) });
-      const tr = translate(queryText, branches, { baseIRI: queryIri });
-      const rows = (await db.runAndReadAll(tr.sql)).getRowObjectsJson();
+      const tr = translate(queryText, branches, { baseIRI: queryIri, dialect });
+      const rows = dialect === 'squirreling' ? await run(engine, tr, tables) : (await db.runAndReadAll(tr.sql)).getRowObjectsJson();
       const text = await readFile(fileOf(result), 'utf8');
       const expected = result.endsWith('.srx') ? readSrx(text) : result.endsWith('.srj') ? readSrj(text) : tr.form === 'CONSTRUCT' ? null : readRdfResults(await parseRdf(result, 'r'));
       if (tr.form === 'CONSTRUCT') {
@@ -174,4 +179,4 @@ for (const dir of manifests) {
 }
 const count = s => results.filter(r => r.status === s).length;
 console.log(`\npass ${count('pass')} / ${results.length}, fail ${count('fail')}, error ${count('error')}, unsupported ${count('unsupported')}`);
-if (!only) await writeFile(path.resolve(import.meta.dirname, 'sparql-results.json'), JSON.stringify(results, null, 1));
+if (!only) await writeFile(path.resolve(import.meta.dirname, dialect === 'duckdb' ? 'sparql-results.json' : 'sparql-results-squirreling.json'), JSON.stringify(results, null, 1));

@@ -1,16 +1,19 @@
 // Differential test: random tables, an R2RML mapping over them and random SPARQL queries.
 // The same RDF, built here directly from the rows, is loaded into Oxigraph, and both answers must agree.
-// node test/differential.js [rounds] [seed]
+// node test/differential.js [rounds] [seed] [squirreling]
 // ROUND=n runs one round, QUERY=... replaces the random queries, SHOWQ=1 (or sql) prints each query, SLOW=ms prints slow ones
 import { writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import oxigraph from 'oxigraph';
 import { DataFactory } from 'n3';
 import { compileMapping, translate, Unsupported } from '../src/index.js';
+import * as engine from 'squirreling';
+import { rowSource, run } from '../src/squirreling.js';
 import { openDb, tableColumns, toTerm, blankNamer, nquads, solutions } from './harness.js';
 
 const { namedNode, literal, blankNode, quad } = DataFactory;
 const EX = 'http://example.org/', XSD = 'http://www.w3.org/2001/XMLSchema#', RDF_TYPE = 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type';
+const dialect = process.argv[4] ?? 'duckdb';
 const rounds = Number(process.argv[2] ?? 100), seed0 = Number(process.argv[3] ?? 1);
 
 // ---------- random ----------
@@ -163,6 +166,8 @@ for (let round = 0; round < rounds; round++) {
   const rows = makeRows();
   const db = await openDb();
   await createTables(db, rows);
+  // the same rows for Squirreling, with dates as JavaScript dates
+  const tables = { person: rows.person.map(p => ({ ...p, born: p.born && new Date(p.born), seen: p.seen && new Date(`${p.seen.replace(' ', 'T')}Z`) })), knows: rowSource(['a', 'b'], () => rows.knows) };
   const branches = compileMapping(MAPPING, { columns: await tableColumns(db, MAPPING), keys: t => (t === 'person' ? ['id'] : null) });
   const store = new oxigraph.Store();
 const quads = quadsOf(rows);
@@ -174,11 +179,11 @@ const quads = quadsOf(rows);
     let expected;
     try { expected = store.query(q); } catch { skipped++; continue; }
     let tr;
-    try { tr = translate(q, branches); } catch (e) { if (e instanceof Unsupported) { unsupported++; continue; } failures.push({ q, error: String(e) }); continue; }
+    try { tr = translate(q, branches, { dialect }); } catch (e) { if (e instanceof Unsupported) { unsupported++; continue; } failures.push({ q, error: String(e) }); continue; }
     let got;
     if (process.env.SHOWQ) console.error('Q', q, process.env.SHOWQ === 'sql' ? tr.sql : '');
     const t0 = performance.now();
-    try { got = (await db.runAndReadAll(tr.sql)).getRowObjectsJson(); } catch (e) { failures.push({ q, error: String(e.message).split('\n')[0] }); continue; }
+    try { got = dialect === 'squirreling' ? await run(engine, tr, tables) : (await db.runAndReadAll(tr.sql)).getRowObjectsJson(); } catch (e) { if (e instanceof Unsupported) { unsupported++; continue; } failures.push({ q, error: String(e.message).split('\n')[0] }); continue; }
     compared++;
     if (process.env.SLOW && performance.now() - t0 > Number(process.env.SLOW)) console.error('slow', round, Math.round(performance.now() - t0), q);
     if (tr.form === 'ASK') {
@@ -199,4 +204,4 @@ const quads = quadsOf(rows);
 }
 console.log(`queries ${total}, compared ${compared}, unsupported ${unsupported}, rejected by Oxigraph ${skipped}, failures ${failures.length}`);
 for (const f of failures.slice(0, 5)) console.log(JSON.stringify(f, null, 1));
-await writeFile(path.resolve(import.meta.dirname, 'differential-results.json'), JSON.stringify({ total, compared, unsupported, skipped, failures }, null, 1));
+await writeFile(path.resolve(import.meta.dirname, dialect === 'duckdb' ? 'differential-results.json' : 'differential-results-squirreling.json'), JSON.stringify({ total, compared, unsupported, skipped, failures }, null, 1));
