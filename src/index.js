@@ -1,8 +1,10 @@
 // SPARQL -> SQL over R2RML mappings. Pure JS (sparqljs + n3), runs in Workers and browsers.
-// The SQL targets DuckDB. Every variable becomes two columns: "<v>" (lexical form) and "<v>__t" (term tag).
+// The SQL targets DuckDB, or Squirreling with { dialect: 'squirreling' }. Every variable becomes two columns: "<v>" (lexical form) and "<v>__t" (term tag).
 // Tag: 'I' = IRI, 'B' = blank node, '@<lang>' = language-tagged string, otherwise the datatype IRI.
 import { Parser } from 'sparqljs';
 import { Parser as TurtleParser } from 'n3';
+import { Unsupported } from './errors.js';
+import { squirreling } from './squirreling.js';
 
 const RR = 'http://www.w3.org/ns/r2rml#';
 const RDF_TYPE = 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type';
@@ -12,7 +14,7 @@ const NUMERIC = ['integer', 'decimal', 'double', 'float', 'int', 'long', 'short'
   'negativeInteger', 'nonPositiveInteger', 'unsignedInt', 'unsignedLong', 'unsignedShort', 'unsignedByte'].map(X);
 const INTEGERS = NUMERIC.filter(t => !['decimal', 'double', 'float'].map(X).includes(t));
 
-export class Unsupported extends Error {}
+export { Unsupported };
 const unsupported = what => { throw new Unsupported(what); };
 
 // ---------- SQL helpers ----------
@@ -25,6 +27,9 @@ const V = v => qid(v), T = v => qid(v + '__t');
 const inList = xs => xs.map(lit).join(', ');
 let aliasCounter = 0;
 let currentCtx;
+// the SQL dialect of the query being translated: null for DuckDB, otherwise the object made in squirreling.js
+let dialect = null;
+const NULL_TEXT = () => (dialect ? 'NULL' : 'NULL::VARCHAR');
 let maxSqlLength = Infinity;
 const checkSize = s => (s.length > maxSqlLength ? unsupported(`a query that needs more than ${maxSqlLength} characters of SQL`) : s);
 const fresh = p => `${p}${++aliasCounter}`;
@@ -246,20 +251,22 @@ const canonicalDouble = s => `(CASE WHEN ${s} IS NULL THEN NULL ELSE list_transf
   )[1])[1])[1] END)`;
 const canonicalDecimal = s => `(CASE WHEN ${s} LIKE '%.%' THEN regexp_replace(rtrim(${s}, '0'), '\\.$', '.0') ELSE ${s} END)`;
 const lexical = (e, type = 'VARCHAR') => {
+  if (dialect) return dialect.lexical(e, sqlTypeToXsd(type));
   const t = sqlTypeToXsd(type), s = `CAST(${e} AS VARCHAR)`;
   return t === X('double') ? canonicalDouble(s) : t === X('decimal') ? canonicalDecimal(s)
     : t === X('dateTime') ? `replace(${s}, ' ', 'T')` : t === X('hexBinary') ? `upper(hex(${e}))` : s;
 };
 // IRI-safe version of a string (R2RML 7.3): percent-encode ASCII characters other than unreserved ones
-const iriSafe = s => `(CASE WHEN regexp_full_match(${s}, '[A-Za-z0-9._~-]*') THEN ${s} ELSE array_to_string(list_transform(string_split(${s}, ''),
+const iriSafe = s => dialect?.iriSafe(s) ?? `(CASE WHEN regexp_full_match(${s}, '[A-Za-z0-9._~-]*') THEN ${s} ELSE array_to_string(list_transform(string_split(${s}, ''),
   lambda c: CASE WHEN regexp_full_match(c, '[A-Za-z0-9._~-]') OR ord(c) > 127 THEN c ELSE url_encode(c) END), '') END)`;
 const IRI_CHARS = '[^\\x00-\\x20<>"{}|^`\\\\]*';
 // a column holding an IRI: resolve against the base and reject values that are not IRIs (a data error)
 const checkedIri = (s, base) => {
+  if (dialect) return dialect.checkedIri(s, base);
   const v = base === undefined ? s : `(CASE WHEN regexp_matches(${s}, '^[A-Za-z][A-Za-z0-9+.-]*:') THEN ${s} ELSE ${lit(base)} || ${s} END)`;
   return `(CASE WHEN ${v} IS NULL OR regexp_full_match(${v}, '[A-Za-z][A-Za-z0-9+.-]*:${IRI_CHARS}') THEN ${v} ELSE error('data error: not an IRI: ' || ${v}) END)`;
 };
-const templateIri = (s, base) => (base === undefined ? s : `(CASE WHEN regexp_matches(${s}, '^[A-Za-z][A-Za-z0-9+.-]*:') THEN ${s} ELSE ${lit(base)} || ${s} END)`);
+const templateIri = (s, base) => (base === undefined ? s : dialect ? dialect.resolveIri(s, base) : `(CASE WHEN regexp_matches(${s}, '^[A-Za-z][A-Za-z0-9+.-]*:') THEN ${s} ELSE ${lit(base)} || ${s} END)`);
 
 const render = (tm, alias) => {
   if (tm.constant !== undefined) return lit(tm.constant);
@@ -356,9 +363,12 @@ const disjointBranches = (a, b) => ['subject', 'predicate', 'object', 'graph'].s
 
 // ---------- relations ----------
 // A relation is { sql, vars: Map<name, { nullable }> } with columns "<v>" and "<v>__t" per var
-const emptyRel = vars => ({ sql: `SELECT ${vars.length ? vars.map(v => `NULL::VARCHAR AS ${V(v)}, NULL::VARCHAR AS ${T(v)}`).join(', ') : '1 AS "_"'} WHERE false`, vars: new Map(vars.map(v => [v, { nullable: false, tags: R_TAGS }])) });
+const emptyRel = vars => ({ sql: `SELECT ${vars.length ? vars.map(v => `${NULL_TEXT()} AS ${V(v)}, ${NULL_TEXT()} AS ${T(v)}`).join(', ') : '1 AS "_"'} WHERE false`, vars: new Map(vars.map(v => [v, { nullable: false, tags: R_TAGS }])) });
 const unitRel = () => ({ sql: 'SELECT 1 AS "_"', vars: new Map(), unit: true });
 const selectList = (vars, f) => [...vars].map(v => f(v)).flat().join(', ') || '1 AS "_"';
+
+// a one-column template's value as text. Squirreling moves join keys into the scan only when they are plain columns
+const rawColumn = (c, tm) => (dialect ? dialect.lexical(c, sqlTypeToXsd(rawOf(Number(tm.raw)).type)) : `CAST(${c} AS VARCHAR)`);
 
 // graph: undefined for the default graph, otherwise the GRAPH term (variable or IRI)
 // dataset: the query's FROM (default) and FROM NAMED (named) IRIs, or undefined for the mapping's own dataset
@@ -394,7 +404,7 @@ const triplePattern = (allBranches, tp0, graph, dataset, known = new Map()) => {
       conds.push(...c);
     }
     const shown = k => ({ v: render(b[k], aliasOf(k)), t: lit(b[k].tag) });
-    const exprOf = k => (b[k].raw ? { v: `CAST(${col(aliasOf(k), b[k].template.find(p => p.col).col)} AS VARCHAR)`, t: lit('<' + b[k].raw), tag: '<' + b[k].raw }
+    const exprOf = k => (b[k].raw ? { v: rawColumn(col(aliasOf(k), b[k].template.find(p => p.col).col), b[k]), t: lit('<' + b[k].raw), tag: '<' + b[k].raw }
       : { ...shown(k), tag: 'R' });
     const binding = new Map();
     for (const k of pos) {
@@ -425,14 +435,14 @@ const triplePattern = (allBranches, tp0, graph, dataset, known = new Map()) => {
     // variables whose columns hold the whole key: two patterns that agree on one read the same row
     const keyVars = unique ? [...binding].filter(([, e]) => isRaw(e.tag) && b.key.every(c => columnsOf(b[e.k]).includes(c))).map(([v]) => v) : [];
     used.push({ b, unique, binding, where, scan: unique && !b.object.parentTable && !graph && !dataset ? { table: b.table, where, keyVars } : null });
-    return [`SELECT ${unique ? '' : 'DISTINCT '}${selectList(varsIn, v => [`${binding.get(v).v} AS ${V(v)}`, `${binding.get(v).t} AS ${T(v)}`])} FROM ${from}${where.length ? ' WHERE ' + where.join(' AND ') : ''}`];
+    return [`SELECT ${unique ? '' : 'DISTINCT '}${selectList(varsIn, v => [`${binding.get(v).v} AS ${V(v)}`, `${binding.get(v).t} AS ${T(v)}`])} FROM ${from}${whereSql(where)}`];
   });
   if (!parts.length) return emptyRel(varsIn);
   const allUnique = used.every(u => u.unique) && used.every((u, i) => used.slice(i + 1).every(w => disjointBranches(u.b, w.b)));
   const tags = v => new Set(used.map(u => u.binding.get(v).tag));
   // a constant subject: read its row once and list the terms of every branch, instead of one read per branch
   const byTable = Map.groupBy(used.map((u, i) => ({ ...u, i })), u => (u.b.object.parentTable ? `join ${u.i}` : u.b.table));
-  if (tp.subject.termType !== 'Variable' && varsIn.length && byTable.size < used.length) {
+  if (!dialect && tp.subject.termType !== 'Variable' && varsIn.length && byTable.size < used.length) {
     parts.splice(0, parts.length, ...[...byTable.values()].map(us => {
       if (us.length === 1) return parts[us[0].i];
       const common = us[0].where.filter(c => us.every(u => u.where.includes(c)));
@@ -449,9 +459,11 @@ const triplePattern = (allBranches, tp0, graph, dataset, known = new Map()) => {
   return u ? { ...R, scan: { ...u, cols: new Map(varsIn.map(v => [v, used[0].binding.get(v)])) } } : R;
 };
 
+const whereSql = conds => (conds.length ? ` WHERE ${(dialect ? conds.flatMap(dialect.selective) : conds).join(' AND ')}` : '');
+
 // Two patterns over one table that agree on a variable holding the table's key read the same row:
 // read the table once instead of joining it with itself
-const scanSql = s => `SELECT ${selectList([...s.cols.keys()], v => [`${s.cols.get(v).v} AS ${V(v)}`, `${s.cols.get(v).t} AS ${T(v)}`])} FROM ${s.table} AS c${s.where.length ? ' WHERE ' + s.where.join(' AND ') : ''}`;
+const scanSql = s => `SELECT ${selectList([...s.cols.keys()], v => [`${s.cols.get(v).v} AS ${V(v)}`, `${s.cols.get(v).t} AS ${T(v)}`])} FROM ${s.table} AS c${whereSql(s.where)}`;
 const mergeScans = (A, B) => {
   const [x, y] = [A.scan, B.scan];
   if (!x || !y || x.table !== y.table) return null;
@@ -530,7 +542,7 @@ const antiJoin = (A, B) => {
   const conds = [...A.vars.keys()].filter(v => B.vars.has(v)).map(v => compatible(a, b, v, false, tagsOf(A, v), tagsOf(B, v)));
   const only = [...B.vars.keys()].filter(v => !A.vars.has(v));
   return {
-    sql: `SELECT ${a}.*, ${only.flatMap(v => [`NULL::VARCHAR AS ${V(v)}`, `NULL::VARCHAR AS ${T(v)}`]).join(', ')}\nFROM (${A.sql}) AS ${a} ANTI JOIN (${B.sql}) AS ${b} ON ${conds.join(' AND ')}`,
+    sql: `SELECT ${a}.*, ${only.flatMap(v => [`${NULL_TEXT()} AS ${V(v)}`, `${NULL_TEXT()} AS ${T(v)}`]).join(', ')}\nFROM (${A.sql}) AS ${a} ANTI JOIN (${B.sql}) AS ${b} ON ${conds.join(' AND ')}`,
     vars: new Map([...A.vars, ...only.map(v => [v, { nullable: true, tags: R_TAGS }])]),
   };
 };
@@ -549,12 +561,12 @@ const minus = (A, B) => {
 const union = (A, B) => {
   const vars = new Map([...A.vars, ...B.vars].map(([v]) => [v, { nullable: !A.vars.has(v) || !B.vars.has(v) || A.vars.get(v).nullable || B.vars.get(v).nullable,
     tags: new Set([...(A.vars.has(v) ? tagsOf(A, v) : []), ...(B.vars.has(v) ? tagsOf(B, v) : [])]) }]));
-  const side = R => `SELECT ${selectList(vars.keys(), v => (R.vars.has(v) ? [V(v), T(v)] : [`NULL::VARCHAR AS ${V(v)}`, `NULL::VARCHAR AS ${T(v)}`]))} FROM (${R.sql})`;
+  const side = R => `SELECT ${selectList(vars.keys(), v => (R.vars.has(v) ? [V(v), T(v)] : [`${NULL_TEXT()} AS ${V(v)}`, `${NULL_TEXT()} AS ${T(v)}`]))} FROM (${R.sql})`;
   return { sql: `${side(A)}\nUNION ALL\n${side(B)}`, vars };
 };
 
 // inside EXISTS, a variable the inner pattern does not bind takes the outer solution's value (substitution)
-const NULL_TERM = { v: 'NULL::VARCHAR', t: 'NULL::VARCHAR' };
+const NULL_TERM = { get v() { return NULL_TEXT(); }, get t() { return NULL_TEXT(); } };
 const outerRef = v => currentCtx?.outer?.(v) ?? NULL_TERM;
 // (also where the inner pattern leaves it unbound, as in an OPTIONAL that did not match)
 const refIn = (A, a) => v => {
@@ -575,7 +587,7 @@ const extend = (A, v, expr) => {
   return { sql: `SELECT ${a}.*, ${e.v} AS ${V(v)}, ${e.t} AS ${T(v)} FROM (${A.sql}) AS ${a}`, vars };
 };
 // col is the stored column: NULL exactly when the variable is unbound, and one value per term when every term has the same raw template
-const varRef = (A, a, v) => (A.vars.has(v) ? { ...renderRef({ v: `${a}.${V(v)}`, t: `${a}.${T(v)}` }, tagsOf(A, v)), col: `${a}.${V(v)}`, distinct: sameRaw(tagsOf(A, v), tagsOf(A, v)) } : { v: 'NULL::VARCHAR', t: 'NULL::VARCHAR' });
+const varRef = (A, a, v) => (A.vars.has(v) ? { ...renderRef({ v: `${a}.${V(v)}`, t: `${a}.${T(v)}` }, tagsOf(A, v)), col: `${a}.${V(v)}`, distinct: sameRaw(tagsOf(A, v), tagsOf(A, v)) } : NULL_TERM);
 
 // The column value that raw template Tn turns into this IRI, or undefined
 const rawValue = (tag, iri) => {
@@ -593,7 +605,7 @@ const rawValue = (tag, iri) => {
 // become column values (rows with other terms can never join and are dropped), so the join compares columns.
 const values = (vals, other = null) => {
   const vars = [...new Set(vals.flatMap(row => Object.keys(row)))].map(k => k.replace(/^\?/, ''));
-  if (!vars.length) return { sql: `SELECT 1 AS "_" FROM range(${vals.length})`, vars: new Map() };
+  if (!vars.length) return { sql: dialect ? vals.map(() => 'SELECT 1 AS "_"').join(' UNION ALL ') || 'SELECT 1 AS "_" WHERE false' : `SELECT 1 AS "_" FROM range(${vals.length})`, vars: new Map() };
   const at = (row, v) => row['?' + v];
   const rawTag = v => {
     const i = other?.vars.get(v);
@@ -606,15 +618,16 @@ const values = (vals, other = null) => {
     : [lit(t.value), lit(t.termType === 'NamedNode' ? 'I' : t.language ? '@' + t.language : t.datatype.value)]);
   const info = v => (raw.get(v) ? { nullable: false, tags: new Set([raw.get(v)]) } : { nullable: true, tags: R_TAGS });
   const cols = vars.flatMap(v => [V(v), T(v)]).join(', ');
-  const sql = kept.length ? `SELECT * FROM (VALUES ${kept.map(row => `(${vars.flatMap(v => termSql(v, at(row, v))).join(', ')})`).join(', ')}) AS t(${cols})`
-    : `SELECT ${vars.flatMap(v => [`NULL::VARCHAR AS ${V(v)}`, `NULL::VARCHAR AS ${T(v)}`]).join(', ')} WHERE false`;
+  const row = r => vars.flatMap(v => termSql(v, at(r, v)).map((x, i) => `${x} AS ${i ? T(v) : V(v)}`)).join(', ');
+  const sql = kept.length && dialect ? `SELECT * FROM (${kept.map(r => `SELECT ${row(r)}`).join(' UNION ALL ')}) AS t${whereSql(['true'])}` : kept.length ? `SELECT * FROM (VALUES ${kept.map(row => `(${vars.flatMap(v => termSql(v, at(row, v))).join(', ')})`).join(', ')}) AS t(${cols})`
+    : `SELECT ${vars.flatMap(v => [`${NULL_TEXT()} AS ${V(v)}`, `${NULL_TEXT()} AS ${T(v)}`]).join(', ')} WHERE false`;
   return { sql, vars: new Map(vars.map(v => [v, info(v)])), valuesRows: vals };
 };
 
 // ---------- expressions ----------
 // compiled expression: { v, t } (a term) or { b } (an SQL boolean)
 const isNumT = t => `${t} IN (${inList(NUMERIC)})`;
-const num = e => (e.n ? e.n : e.b ? `(CASE WHEN ${e.b} THEN 1 ELSE 0 END)` : `(CASE WHEN ${isNumT(e.t)} THEN TRY_CAST(${e.v} AS DOUBLE) END)`);
+const num = e => (dialect ? dialect.sortNumber(asTerm(e)) : e.n ? e.n : e.b ? `(CASE WHEN ${e.b} THEN 1 ELSE 0 END)` : `(CASE WHEN ${isNumT(e.t)} THEN TRY_CAST(${e.v} AS DOUBLE) END)`);
 // Bind a value once and use it many times in a larger expression. Operators repeat their arguments (a value, its type,
 // its numeric value), so without this the SQL would grow exponentially with the depth of an expression.
 const bind = (value, body) => { const h = fresh('__h'); return `list_transform([${value}], lambda ${h}: ${body(h)})[1]`; };
@@ -624,7 +637,7 @@ const sizeOf = e => (e.s ?? e.b ?? e.v + e.t).length;
 const structOf = e => (e.s ? e.s : e.b ? bind(e.b, h => structOf(asTerm({ b: h })))
   : `struct_pack(v := ${e.v}, t := ${e.t}, n := ${e.n ? `CAST(${e.n} AS DOUBLE)` : 'NULL::DOUBLE'})`);
 const fieldsOf = (h, e) => ({ v: `${h}.v`, t: `${h}.t`, ...(e.n ? { n: `${h}.n` } : {}) });
-const ebv = e => (e.b ? e.b : e.s ? bind(e.s, h => ebv(fieldsOf(h, e)))
+const ebv = e => (e.ebv ? e.ebv : dialect && !e.b ? dialect.ebv(e) : e.b ? e.b : e.s ? bind(e.s, h => ebv(fieldsOf(h, e)))
   : `(CASE WHEN ${e.t} = ${lit(X('boolean'))} THEN ${e.v} IN ('true', '1') WHEN ${isNumT(e.t)} THEN TRY_CAST(${e.v} AS DOUBLE) <> 0 WHEN ${e.t} = ${lit(X('string'))} OR ${e.t} LIKE '@%' THEN length(${e.v}) > 0 END)`);
 const asTerm = e => (e.b ? { v: `(CASE WHEN ${e.b} THEN 'true' WHEN NOT (${e.b}) THEN 'false' END)`, t: `(CASE WHEN (${e.b}) IS NOT NULL THEN ${lit(X('boolean'))} END)` } : e);
 const isStr = e => `(${e.t} = ${lit(X('string'))} OR ${e.t} LIKE '@%')`;
@@ -689,6 +702,7 @@ const xpathRegex = (pattern, flags, patternTerm) => {
 };
 
 const compileExpr = (e, resolve) => {
+  if (dialect) return e.termType === 'Variable' ? resolve(e.value) : dialect.expression(e, x => (x.type === 'aggregate' ? resolve(aggKey(x)) : x.termType ? resolve(x.value) : { exists: existsSql(x, resolve) }), { baseIRI: currentCtx.baseIRI, unsupported });
   const bound = [];
   const r = compileTerm(e, resolve, bound);
   const { h, xs } = bound[0] ?? {};
@@ -850,22 +864,23 @@ const compileTerm = (e, resolve, bound) => {
       return { v, t: `(CASE WHEN ${a.t} = ${lit(X('dateTime'))} AND ${z} <> '' THEN ${lit(X('dayTimeDuration'))} END)` };
     }
     // EXISTS { P }: P has a solution compatible with the current one (its bound variables agree)
-    case 'exists': case 'notexists': {
-      // the outer solution is looked up in the outer context
-      const outerCtx = currentCtx;
-      const outer = v => { const inner = currentCtx; currentCtx = outerCtx; try { return resolve(v); } finally { currentCtx = inner; } };
-      const B = groupPattern({ ...currentCtx, outer }, e.args[0].type === 'group' ? e.args[0].patterns : [e.args[0]]);
-      currentCtx = outerCtx;
-      const x = fresh('x');
-      const conds = [...B.vars.keys()].map(v => {
-        const outer = resolve(v), inner = renderRef({ v: `${x}.${V(v)}`, t: `${x}.${T(v)}` }, tagsOf(B, v));
-        return `(${outer.v} IS NULL OR ${inner.v} IS NULL OR (${inner.v} = ${outer.v} AND ${inner.t} = ${outer.t}))`;
-      });
-      const ex = `EXISTS (SELECT 1 FROM (${B.sql}) AS ${x}${conds.length ? ' WHERE ' + conds.join(' AND ') : ''})`;
-      return { b: op === 'exists' ? ex : `(NOT ${ex})` };
-    }
+    case 'exists': case 'notexists': { const ex = existsSql(e, resolve); return { b: op === 'exists' ? ex : `(NOT ${ex})` }; }
     default: unsupported(`function ${op}`);
   }
+};
+
+const existsSql = (e, resolve) => {
+  // the outer solution is looked up in the outer context
+  const outerCtx = currentCtx;
+  const outer = v => { const inner = currentCtx; currentCtx = outerCtx; try { return resolve(v); } finally { currentCtx = inner; } };
+  const B = groupPattern({ ...currentCtx, outer }, e.args[0].type === 'group' ? e.args[0].patterns : [e.args[0]]);
+  currentCtx = outerCtx;
+  const x = fresh('x');
+  const conds = [...B.vars.keys()].map(v => {
+    const outer = resolve(v), inner = renderRef({ v: `${x}.${V(v)}`, t: `${x}.${T(v)}` }, tagsOf(B, v));
+    return `(${outer.v} IS NULL OR ${inner.v} IS NULL OR (${inner.v} = ${outer.v} AND ${inner.t} = ${outer.t}))`;
+  });
+  return `EXISTS (SELECT 1 FROM (${B.sql}) AS ${x}${conds.length ? ' WHERE ' + conds.join(' AND ') : ''})`;
 };
 
 // ---------- aggregates ----------
@@ -886,11 +901,17 @@ const aggregateSql = (agg0, resolve) => {
   if (agg.expression.type === 'wildcard' || agg.expression.value === '*') {
     // COUNT(DISTINCT *) counts distinct solutions
     const vs = [...(agg.vars ?? [])].filter(v => !v.startsWith('__'));
-    const row = vs.length ? `struct_pack(${vs.flatMap(v => [`${qid(v)} := ${resolve(v).v}`, `${qid(v + '__t')} := ${resolve(v).t}`]).join(', ')})` : '1';
+    const row = vs.length && !dialect ? `struct_pack(${vs.flatMap(v => [`${qid(v)} := ${resolve(v).v}`, `${qid(v + '__t')} := ${resolve(v).t}`]).join(', ')})` : '1';
     const all = agg.vars && [...agg.vars].includes('__one') ? `COUNT(${resolve('__one').v})` : 'COUNT(*)';
+    if (dialect) return dialect.count(agg.distinct ? `COUNT(DISTINCT ${vs.length ? dialect.term(...vs.map(resolve)) : '1'})` : all);
     return numTerm(agg.distinct ? `COUNT(DISTINCT ${row})` : all, lit(X('integer')));
   }
   const x = asTerm(compileExpr(agg.expression, resolve));
+  if (dialect) {
+    const name = agg.aggregation.toLowerCase();
+    if (name === 'count') return dialect.count(agg.distinct ? `COUNT(DISTINCT ${x.distinct ? x.col : dialect.term(x)})` : `COUNT(${x.col ?? x.v})`);
+    return dialect.aggregate(name, x, agg) ?? unsupported(`aggregate ${agg.aggregation}`);
+  }
   const key = `(${x.v} || '|' || ${x.t})`;
   switch (agg.aggregation.toLowerCase()) {
     case 'count': return numTerm(`COUNT(${d}${agg.distinct ? (x.distinct ? x.col : key) : x.col ?? x.v})`, lit(X('integer')));
@@ -981,6 +1002,7 @@ const zeroLength = (ctx, s, o) => {
 };
 const closure = (ctx, inner, s) => {
   const e = pathPairs(ctx, inner);
+  if (dialect) return `(SELECT * FROM ${dialect.closure(e, s.termType === 'Variable' ? null : { v: s.value, t: termTag(s) })})`;
   // start from the subject when it is known
   const [edges, reach] = [fresh('__edges'), fresh('__reach')];
   const seed = s.termType === 'Variable' ? `SELECT * FROM ${edges}` : `SELECT * FROM ${edges} WHERE x = ${lit(s.value)} AND xt = ${lit(termTag(s))}`;
@@ -1026,10 +1048,12 @@ const bindGraph = (X, k, g) => {
   if (X.vars.has(g)) {
     const gv = varRef(X, a, g), kv = varRef(X, a, k);
     vars.set(g, { nullable: false, tags: R_TAGS });
-    return { sql: `SELECT * EXCLUDE (${V(k)}, ${T(k)}, ${V(g)}, ${T(g)}), ${kv.v} AS ${V(g)}, ${kv.t} AS ${T(g)} FROM (${X.sql}) AS ${a}
+    const rest = dialect && [...X.vars.keys()].filter(v => v !== k && v !== g).flatMap(v => [`${a}.${V(v)}`, `${a}.${T(v)}`]);
+    return { sql: `SELECT ${rest ? [...rest, ''].join(', ') : `* EXCLUDE (${V(k)}, ${T(k)}, ${V(g)}, ${T(g)}), `}${kv.v} AS ${V(g)}, ${kv.t} AS ${T(g)} FROM (${X.sql}) AS ${a}
       WHERE ${gv.v} IS NULL OR (${gv.v} = ${kv.v} AND ${gv.t} = ${kv.t})`, vars };
   }
   vars.set(g, X.vars.get(k));
+  if (dialect) return { sql: `SELECT ${selectList(X.vars.keys(), v => [`${a}.${V(v)} AS ${V(v === k ? g : v)}`, `${a}.${T(v)} AS ${T(v === k ? g : v)}`])} FROM (${X.sql}) AS ${a}`, vars };
   return { sql: `SELECT * RENAME (${V(k)} AS ${V(g)}, ${T(k)} AS ${T(g)}) FROM (${X.sql}) AS ${a}`, vars };
 };
 const graphNames = (ctx, name) => {
@@ -1075,7 +1099,7 @@ const groupPattern = (ctx, patterns) => {
         const B = groupPattern(ctx, inner);
         const shared = [...R.vars.keys()].filter(v => B.vars.has(v));
         if (!R.unit && !innerFilters.length && shared.length && shared.every(v => !R.vars.get(v).nullable && !B.vars.get(v).nullable)
-          && patterns.some(f => f.type === 'filter' && unboundVars(f.expression).some(v => B.vars.has(v) && !R.vars.has(v) && !B.vars.get(v).nullable))) {
+          && !dialect && patterns.some(f => f.type === 'filter' && unboundVars(f.expression).some(v => B.vars.has(v) && !R.vars.has(v) && !B.vars.get(v).nullable))) {
           R = antiJoin(R, B);
           break;
         }
@@ -1152,7 +1176,7 @@ const selectQuery = (ctx, q) => {
     return `${num(e)} ${dir}, ${e.v} ${dir}`;
   });
   // a value whose type could not be worked out is an error, so the variable is unbound
-  const sel = out.flatMap(v => (R.vars.has(v) ? (r => [`(CASE WHEN ${r.t} IS NOT NULL THEN ${r.v} END) AS ${V(v)}`, `(CASE WHEN ${r.v} IS NOT NULL THEN ${r.t} END) AS ${T(v)}`])(varRef(R, a, v)) : [`NULL::VARCHAR AS ${V(v)}`, `NULL::VARCHAR AS ${T(v)}`]));
+  const sel = out.flatMap(v => (R.vars.has(v) ? (r => [`(CASE WHEN ${r.t} IS NOT NULL THEN ${r.v} END) AS ${V(v)}`, `(CASE WHEN ${r.v} IS NOT NULL THEN ${r.t} END) AS ${T(v)}`])(varRef(R, a, v)) : [`${NULL_TEXT()} AS ${V(v)}`, `${NULL_TEXT()} AS ${T(v)}`]));
   let sql = `SELECT ${q.distinct || q.reduced ? 'DISTINCT ' : ''}${sel.join(', ') || '1 AS "_"'} FROM (${R.sql}) AS ${a}`;
   if (order.length) sql = q.distinct
     ? `SELECT * FROM (${sql}) AS ${a} ORDER BY ${order.join(', ')}` : `${sql} ORDER BY ${order.join(', ')}`;
@@ -1165,7 +1189,7 @@ const selectQuery = (ctx, q) => {
     });
     const base = `SELECT ${q.distinct || q.reduced ? 'DISTINCT ' : ''}${sel.join(', ')} FROM (${R.sql}) AS ${a}`;
     const from = q.offset ?? 0, to = q.limit !== undefined ? ` AND "__rn" <= ${from + q.limit}` : '';
-    sql = `SELECT * EXCLUDE ("__rn") FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY ${keysOut.flatMap(k => [`${a}.${V(k)}`, `${a}.${T(k)}`]).join(', ')}${within.length ? ' ORDER BY ' + within.join(', ') : ''}) AS "__rn" FROM (${base}) AS ${a}) WHERE "__rn" > ${from}${to}`;
+    sql = `SELECT ${dialect ? out.flatMap(v => [V(v), T(v)]).join(', ') : '* EXCLUDE ("__rn")'} FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY ${keysOut.flatMap(k => [`${a}.${V(k)}`, `${a}.${T(k)}`]).join(', ')}${within.length ? ' ORDER BY ' + within.join(', ') : ''}) AS "__rn" FROM (${base}) AS ${a}) WHERE "__rn" > ${from}${to}`;
     return { sql, vars: new Map(out.map(v => [v, { nullable: true }])) };
   }
   if (q.limit !== undefined) sql += ` LIMIT ${q.limit}`;
@@ -1187,7 +1211,7 @@ const construct = (ctx, q) => {
       WHERE ${s0.t} IN ('I', 'B') AND ${p0.t} = 'I' AND ${o0.v} IS NOT NULL AND ${o0.t} IS NOT NULL`;
   });
   // number the solutions once, so that every template triple of a solution sees the same number
-  const sql = parts.length ? `WITH __solutions AS MATERIALIZED (${numbered})\n${parts.join('\nUNION\n')}` : `SELECT NULL AS "s", NULL AS "s__t", NULL AS "p", NULL AS "p__t", NULL AS "o", NULL AS "o__t" WHERE false`;
+  const sql = parts.length ? `WITH __solutions AS ${dialect ? '' : 'MATERIALIZED '}(${numbered})\n${parts.join('\nUNION\n')}` : `SELECT NULL AS "s", NULL AS "s__t", NULL AS "p", NULL AS "p__t", NULL AS "o", NULL AS "o__t" WHERE false`;
   return { sql: checkSize(sql), vars: ['s', 'p', 'o'], form: 'CONSTRUCT' };
 };
 
@@ -1263,9 +1287,14 @@ const parse = (parser, sparql) => {
 };
 // Running out of stack or string length means the query is too deeply nested, not that something is broken
 export const translate = (...args) => {
-  try { return translateQuery(...args); } catch (e) { if (e instanceof RangeError) unsupported('a query this deeply nested'); throw e; }
+  try {
+    const translated = translateQuery(...args);
+    return dialect ? { ...translated, functions: dialect.functions, closures: dialect.closures } : translated;
+  } catch (e) { if (e instanceof RangeError) unsupported('a query this deeply nested'); throw e; } finally { dialect = null; }
 };
-const translateQuery = (sparql, branches, { prefixes = {}, baseIRI, maxSqlLength: limit = 2_000_000 } = {}) => {
+const translateQuery = (sparql, branches, { prefixes = {}, baseIRI, maxSqlLength: limit = 2_000_000, dialect: name = 'duckdb' } = {}) => {
+  if (name !== 'duckdb' && name !== 'squirreling') throw new TypeError(`unknown dialect: ${name}`);
+  dialect = name === 'squirreling' ? squirreling() : null;
   aliasCounter = 0; hiddenCounter = 0; maxSqlLength = limit;
   const q = parse(new Parser({ skipValidation: true, prefixes: { ...DEFAULT_PREFIXES, ...prefixes }, baseIRI }), sparql);
   normalizeIris(q, /^[A-Za-z][A-Za-z0-9+.-]*:\/\/[^/?#]*\//.exec(q.base ?? baseIRI ?? '')?.[0]);

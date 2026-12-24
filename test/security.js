@@ -1,9 +1,11 @@
-// Safety of the generated SQL. node test/security.js
-// 1. Hostile text in every place a query can hold text never changes the shape of the SQL (compared as DuckDB's syntax tree).
+// Safety of the generated SQL. node test/security.js [squirreling]
+// 1. Hostile text in every place a query can hold text never changes the shape of the SQL (compared as the engine's syntax tree).
 // 2. Short queries never become huge SQL.
 // 3. Odd names and terms give right answers or an Unsupported error, never another error.
 import assert from 'node:assert/strict';
-import { compileMapping, translate, toSparqlJson, Unsupported } from '../src/index.js';
+import * as engine from 'squirreling';
+import { compileMapping, translate as translateTo, toSparqlJson, Unsupported } from '../src/index.js';
+import { run as runIn } from '../src/squirreling.js';
 import { openDb, tableColumns } from './harness.js';
 
 const MAPPING = `@prefix rr: <http://www.w3.org/ns/r2rml#> . @prefix ex: <http://e/> .
@@ -13,13 +15,17 @@ const MAPPING = `@prefix rr: <http://www.w3.org/ns/r2rml#> . @prefix ex: <http:/
 <#D> rr:logicalTable [ rr:tableName "edges" ]; rr:subjectMap [ rr:template "http://e/p/{id}" ];
   rr:predicateObjectMap [ rr:predicate ex:name; rr:objectMap [ rr:column "name" ] ], [ rr:predicate ex:next; rr:objectMap [ rr:template "http://e/p/{next}" ] ],
     [ rr:predicate ex:age; rr:objectMap [ rr:column "age" ] ].`;
+const dialect = process.argv[2] ?? 'duckdb';
+const translate = (q, m, options) => translateTo(q, m, { dialect, ...options });
 const db = await openDb();
 await db.run(`CREATE TABLE edges AS SELECT * FROM (VALUES ('a', 'b', 'O''Neil', 3), ('b', 'c/d', '"; DROP TABLE edges; --', 40), ('c/d', 'a', 'x', 5)) AS t(id, next, name, age)`);
 const mapping = compileMapping(MAPPING, { columns: await tableColumns(db, MAPPING), keys: () => ['id'] });
+const tableRows = async t => (await db.runAndReadAll(`SELECT * FROM ${t}`)).getRowObjectsJS();
+const rowsOf = async (t, table = 'edges') => (dialect === 'squirreling' ? runIn(engine, t, { [table]: await tableRows(table) }) : (await db.runAndReadAll(t.sql)).getRowObjectsJson());
 const P = 'PREFIX ex: <http://e/> PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> ';
 const run = async (q, options) => {
   const t = translate(P + q, mapping, options);
-  return toSparqlJson(t, (await db.runAndReadAll(t.sql)).getRowObjectsJson());
+  return toSparqlJson(t, await rowsOf(t));
 };
 const count = async q => (await run(q)).results?.bindings.length;
 const tests = [];
@@ -44,7 +50,10 @@ const PLACES = {
   'construct': s => `CONSTRUCT { ?x ${iri(s)} ${str(s)} . _:b ex:p ${str(s)}@en } WHERE { ?x ex:name ?n }`,
 };
 // the syntax tree with every string constant that is part of the payload left out
-const shape = async sql => {
+const squirrelingShape = ({ sql, functions }) => JSON.stringify(engine.parseSql({ query: sql, functions }), (k, v) => (/^position/.test(k) ? undefined : typeof v === 'bigint' ? '' : k === 'value' && typeof v === 'string' ? '' : v)).replace(/__agg_\w+/g, '__agg');
+const shape = async t => {
+  if (dialect === 'squirreling') return [t, ...Object.values(t.closures).map(c => ({ sql: c.edges, functions: t.functions }))].map(squirrelingShape).join('\n');
+  const { sql } = t;
   const [row] = (await db.runAndReadAll(`SELECT json_serialize_sql(CAST($1 AS VARCHAR)) AS j`, [sql])).getRowObjectsJson();
   const tree = JSON.parse(typeof row.j === 'string' ? row.j : JSON.stringify(row.j));
   assert.equal(tree.error, false, `${tree.error_message}`);
@@ -53,8 +62,8 @@ const shape = async sql => {
   return JSON.stringify(tree, (k, v) => (k.startsWith('query_location') ? undefined : ['value', 'text'].includes(k) && typeof v === 'string' ? '' : v)).replace(/__agg_\w+/g, '__agg');
 };
 for (const [place, q] of Object.entries(PLACES)) test(`injection: ${place}`, async () => {
-  const plain = await shape(translate(P + q('zz'), mapping).sql);
-  for (const s of HOSTILE) assert.equal(await shape(translate(P + q(s), mapping).sql), plain, `shape changed by ${str(s)}`);
+  const plain = await shape(translate(P + q('zz'), mapping));
+  for (const s of HOSTILE) assert.equal(await shape(translate(P + q(s), mapping)), plain, `shape changed by ${str(s)}`);
 });
 test('injection: base IRI and values still match', async () => {
   await run('SELECT (IRI("x") AS ?i) { }', { baseIRI: "http://e/'; DROP TABLE edges; --/" });
@@ -75,7 +84,7 @@ const DEEP = d => ({
 for (const name of Object.keys(DEEP(1))) test(`size: nested ${name} grows linearly`, async () => {
   const [short, { sql }] = [6, 12].map(d => DEEP(d)[name]).map(e => translate(`${P}SELECT * { ?x ex:age ?n FILTER(${e}) BIND(${e} AS ?r) }`, mapping));
   assert.ok(sql.length < 2.5 * short.sql.length, `${short.sql.length} -> ${sql.length} characters`);
-  await db.run(`EXPLAIN ${sql}`);
+  if (dialect === 'duckdb') await db.run(`EXPLAIN ${sql}`);
 });
 test('size: over the limit is Unsupported', () => assert.throws(() => translate(`${P}SELECT * { ${'?x ?p ?o . '.repeat(50)} }`, mapping, { maxSqlLength: 10_000 }), Unsupported));
 test('size: deep nesting is Unsupported, not a crash', () => assert.throws(() => translate(`${P}SELECT * { ${'{'.repeat(20_000)} ?x ex:name ?n ${'}'.repeat(20_000)} }`, mapping), Unsupported));
@@ -92,7 +101,7 @@ test('time: matching an IRI against a template with many columns is linear', () 
   translate(`SELECT * { <http://e/${'/'.repeat(20_000)}y> a ?c }`, branches);
   assert.ok(performance.now() - start < 1000);
   const { sql } = translate('SELECT * { <http://e/1/2//4%2F5/x> a ?c }', branches);
-  for (const c of [`"a" AS VARCHAR) = '1'`, `"b" AS VARCHAR) = '2'`, `"c" AS VARCHAR) = ''`, `"d" AS VARCHAR) = '4/5'`]) assert.ok(sql.includes(c) || sql.includes(c.replace(' AS VARCHAR)', '')), c);
+  for (const c of dialect === 'squirreling' ? [] : [`"a" AS VARCHAR) = '1'`, `"b" AS VARCHAR) = '2'`, `"c" AS VARCHAR) = ''`, `"d" AS VARCHAR) = '4/5'`]) assert.ok(sql.includes(c) || sql.includes(c.replace(' AS VARCHAR)', '')), c);
 });
 
 // ---------- 3. names and terms ----------
@@ -130,7 +139,7 @@ test('terms: constants match columns by their RDF form', async () => {
       rr:predicateObjectMap [ rr:predicate ex:r; rr:objectMap [ rr:column "r"; rr:termType rr:IRI ], [ rr:template "{r}/{b}" ] ];
       rr:predicateObjectMap [ rr:predicate ex:l; rr:objectMap [ rr:template "{a} {b}"; rr:termType rr:Literal ] ].`;
   const branches = compileMapping(M, { columns: await tableColumns(db, M), baseIRI: 'http://base/' });
-  const matches = async pattern => (await db.runAndReadAll(translate(`${P}ASK { ${pattern} }`, branches).sql)).getRowObjectsJson()[0].ask;
+  const matches = async pattern => (await rowsOf(translate(`${P}ASK { ${pattern} }`, branches), 'forms'))[0].ask;
   for (const o of ['ex:d 2.5E0', 'ex:d "2.5E0"^^xsd:double', 'ex:m 1.5', 'ex:t "2024-01-31T10:20:30"^^xsd:dateTime', 'ex:h "6162"^^xsd:hexBinary', 'ex:r <http://base/rel>', 'ex:r <http://base/rel/z>', 'ex:l "x-y z"'])
     assert.ok(await matches(`<http://e/x-y-z> ${o}`), o);
   for (const o of ['ex:d 2.5', 'ex:d 2.6E0', 'ex:r <http://e/rel>', 'ex:l "x-y  z"']) assert.ok(!await matches(`<http://e/x-y-z> ${o}`), o);

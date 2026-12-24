@@ -42,13 +42,29 @@ Returns `{ sql, vars, columns, form }`. `form` is `'SELECT'`, `'ASK'` or `'CONST
 
 Options: `prefixes`, `baseIRI`, and `maxSqlLength` (default 2,000,000): a query that needs more SQL than this throws `Unsupported`.
 
+## Without DuckDB
+
+`dialect: 'squirreling'` writes SQL for [Squirreling](https://github.com/hyparam/squirreling), an SQL engine in plain JavaScript that runs in Cloudflare Workers. Translate and run in the same process: expressions are JavaScript functions that go to the engine with the SQL.
+
+```js
+import * as engine from 'squirreling';
+import { compileMapping, translate, toSparqlJson } from '@queria-io/sparql-to-sql';
+import { run } from '@queria-io/sparql-to-sql/squirreling';
+
+const query = translate(sparql, mapping, { dialect: 'squirreling' });
+const rows = await run(engine, query, tables, { signal }); // tables: Squirreling data sources by rr:tableName
+const json = toSparqlJson(query, rows);
+```
+
+Use `rr:tableName` with your own data sources rather than `rr:sqlQuery`, so that conditions and join keys reach the source. Regular expressions run on JavaScript's engine, which backtracks: give untrusted queries a CPU limit. Aggregates other than COUNT keep a group's values in memory.
+
 ## Supported
 
 SELECT, ASK and CONSTRUCT; basic graph patterns, OPTIONAL, UNION, MINUS, FILTER, BIND, VALUES, subqueries, GRAPH and FROM / FROM NAMED; property paths (with recursive CTEs); aggregates and GROUP BY / HAVING; ORDER BY, LIMIT, OFFSET, DISTINCT, REDUCED; EXISTS and NOT EXISTS; the SPARQL 1.1 functions and XPath casts except those listed below.
 
-Not supported: SPARQL Update, DESCRIBE, SERVICE, `SHA384`, `SHA512`.
+Not supported: SPARQL Update, DESCRIBE, SERVICE, and with DuckDB `SHA384` and `SHA512`. With Squirreling, a few queries that use an outer variable deep inside an EXISTS.
 
-Decimal arithmetic other than SUM is done in double precision, so results are exact to about 15 digits.
+With DuckDB, decimal arithmetic other than SUM is done in double precision, so results are exact to about 15 digits. With Squirreling it is exact, and division keeps 18 decimal places.
 
 ## Conformance
 
@@ -60,6 +76,14 @@ The tests download the W3C suites (`npm run fetch-tests`) and compare answers as
 | SPARQL 1.1 query tests | 237 / 242 | `SHA384` and `SHA512` (4, not in DuckDB), `BNODE(str)` (1) |
 | SPARQL 1.0 query tests | 283 / 285 | Term 8 (`+5` is read as `5` by the parser), construct-reification-1 (parser error on `[ ... ] .` in a template) |
 | Random queries against Oxigraph | 9,000 / 9,000 | see below |
+
+With `dialect: 'squirreling'` (`npm run test:squirreling`; the R2RML test cases are written for a SQL database and are not run):
+
+| Suite | Result | Not passing |
+| --- | --- | --- |
+| SPARQL 1.1 query tests | 241 / 242 | `BNODE(str)` |
+| SPARQL 1.0 query tests | 283 / 285 | the same two |
+| Random queries against Oxigraph | 3,591 / 3,600 | the rest are `Unsupported` (EXISTS) |
 
 ```bash
 npm run fetch-tests

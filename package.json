@@ -1,11 +1,12 @@
 {
   "name": "@queria-io/sparql-to-sql",
   "version": "0.0.0",
-  "description": "Translate SPARQL queries to SQL over R2RML mappings. Pure JavaScript, runs in Workers, browsers and Node",
+  "description": "Translate SPARQL queries to SQL over R2RML mappings, for DuckDB and Squirreling. Pure JavaScript, runs in Workers, browsers and Node",
   "license": "MIT",
   "type": "module",
   "exports": {
-    ".": "./src/index.js"
+    ".": "./src/index.js",
+    "./squirreling": "./src/squirreling.js"
   },
   "files": [
     "src"
@@ -15,9 +16,11 @@
     "test:r2rml": "node test/r2rml.js",
     "test:sparql": "node test/sparql.js",
     "test:random": "node test/differential.js",
-    "test:security": "node test/security.js"
+    "test:security": "node test/security.js",
+    "test:squirreling": "node test/sparql.js sparql11 squirreling && node test/sparql.js sparql10 squirreling && node test/differential.js 60 11 squirreling && node test/security.js squirreling"
   },
   "dependencies": {
+    "@noble/hashes": "^2.5.1",
     "n3": "^2.13.12",
     "sparqljs": "^3.7.4"
   },
@@ -25,6 +28,7 @@
     "@duckdb/node-api": "^2.0.1-r.2",
     "oxigraph": "^0.5.14",
     "rdf-canonize": "^4.0.1",
-    "rdfxml-streaming-parser": "^3.3.1"
+    "rdfxml-streaming-parser": "^3.3.1",
+    "squirreling": "^0.17.17"
   }
 }
