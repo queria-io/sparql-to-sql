@@ -237,9 +237,10 @@ const FUNCTIONS = {
   lcase: a => withString(a, s => s.toLowerCase()),
   // the language tag survives only when every argument has the same one
   concat: (...xs) => (xs.every(x => x && isString(x)) ? term(xs.map(x => x.v).join(''), xs.length && xs.every(x => x.t === xs[0].t) ? xs[0].t : X('string')) : undefined),
-  substr: (a, s, l) => {
-    const [from, length] = [number(s), l === undefined ? undefined : number(l)].map(n => n && Math.floor(toDouble(n) + 0.5));
-    return a && isString(a) && from !== undefined ? term([...a.v].filter((_, i) => i + 1 >= from && (length === undefined || i + 1 < from + length)).join(''), a.t) : undefined;
+  substr: (a, s, ...rest) => {
+    const [from, length] = [s, ...rest].map(x => { const n = x && number(x); return n && Math.floor(toDouble(n) + 0.5); });
+    if (!a || !isString(a) || from === undefined || (rest.length && length === undefined)) return undefined;
+    return term([...a.v].filter((_, i) => i + 1 >= from && (length === undefined || i + 1 < from + length)).join(''), a.t);
   },
   ...Object.fromEntries(['abs', 'ceil', 'floor', 'round'].map(op => [op, a => numeric(a, n => rounded(op, n))])),
   year: a => part(a, 'y'), month: a => part(a, 'mo'), day: a => part(a, 'd'), hours: a => part(a, 'h'), minutes: a => part(a, 'mi'),

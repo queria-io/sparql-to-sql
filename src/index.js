@@ -783,7 +783,14 @@ const compileTerm = (e, resolve, bound) => {
       const same = xs.slice(1).map(x => `${x.t} = ${xs[0].t}`).join(' AND ') || 'true';
       return { v: `(CASE WHEN ${ok} THEN ${xs.map(x => x.v).join(' || ')} END)`, t: `(CASE WHEN ${ok} THEN (CASE WHEN ${same} THEN ${xs[0].t} ELSE ${lit(X('string'))} END) END)` };
     }
-    case 'substr': { const [a, s, l] = args(); return { v: l ? `substr(${a.v}, CAST(${num(s)} AS BIGINT), CAST(${num(l)} AS BIGINT))` : `substr(${a.v}, CAST(${num(s)} AS BIGINT))`, t: a.t }; }
+    // XPath keeps the positions from round(s) up to round(s) + round(l), where a start before the string uses up some of the length
+    case 'substr': {
+      const [a, s, l] = args();
+      const [from, length] = [s, l].map(x => x && `CAST(floor(${num(x)} + 0.5) AS BIGINT)`);
+      const start = `greatest(${from}, 1)`;
+      const ok = `${isStr(a)} AND ${num(s)} IS NOT NULL${l ? ` AND ${num(l)} IS NOT NULL` : ''}`;
+      return { v: `(CASE WHEN ${ok} THEN substr(${a.v}, ${start}${l ? `, greatest(${from} + ${length} - ${start}, 0)` : ''}) END)`, t: `(CASE WHEN ${ok} THEN ${a.t} END)` };
+    }
     case 'abs': case 'ceil': case 'floor': case 'round': { const [a] = args(); return numTerm(`${op}(${num(a)})`, a.t); }
     case 'year': case 'month': case 'day': case 'hours': case 'minutes': {
       const [a] = args(); const part = { hours: 'hour', minutes: 'minute' }[op] ?? op;
@@ -843,8 +850,8 @@ const compileTerm = (e, resolve, bound) => {
         t: `(CASE WHEN ${compat(a, b)} THEN (CASE WHEN ${at} > 0 THEN ${a.t} ELSE ${lit(X('string'))} END) END)` };
     }
     case 'replace': { const [a, p, r, f] = args(); return { v: `(CASE WHEN ${isStr(a)} THEN regexp_replace(${a.v}, ${p.v}, regexp_replace(${r.v}, '\\$(\\d)', '\\\\\\1', 'g'), 'g' || ${f ? f.v : "''"}) END)`, t: `(CASE WHEN ${isStr(a)} THEN ${a.t} END)` }; }
-    case 'md5': case 'sha1': case 'sha256': { const [a] = args(); return strTerm(`${op}(${a.v})`); }
-    case 'encode_for_uri': { const [a] = args(); return strTerm(`url_encode(${a.v})`); }
+    case 'md5': case 'sha1': case 'sha256': { const [a] = args(); return strTerm(`(CASE WHEN ${isStr(a)} THEN ${op}(${a.v}) END)`); }
+    case 'encode_for_uri': { const [a] = args(); return strTerm(`(CASE WHEN ${isStr(a)} THEN url_encode(${a.v}) END)`); }
     case 'langmatches': { const [a, b] = args(); return { b: `(CASE WHEN ${b.v} = '*' THEN ${a.v} <> '' ELSE lower(${a.v}) = lower(${b.v}) OR starts_with(lower(${a.v}), lower(${b.v}) || '-') END)` }; }
     case 'seconds': { const [a] = args(); return numTerm(`(epoch_ms(TRY_CAST(${a.v} AS TIMESTAMP)) % 60000) / 1000.0`, lit(X('decimal'))); }
     case 'strlang': { const [a, l] = args(); return settled({ v: a.v, t: `(CASE WHEN ${a.t} = ${lit(X('string'))} AND ${isStr(l)} AND regexp_full_match(${l.v}, '[A-Za-z]+(-[A-Za-z0-9]+)*') THEN '@' || lower(${l.v}) END)` }); }
