@@ -506,9 +506,9 @@ const merged = (A, B, a, b, rightNullable = false) => {
   const ref = v => {
     if (!both(v) || narrowed(v)) return A.vars.has(v) ? side(A, a, v) : side(B, b, v);
     if (!A.vars.get(v).nullable) return side(A, a, v);
-    if (sameRaw(tagsOf(A, v), tagsOf(B, v))) return { v: `COALESCE(${a}.${V(v)}, ${b}.${V(v)})`, t: `COALESCE(${a}.${T(v)}, ${b}.${T(v)})` };
+    if (sameRaw(tagsOf(A, v), tagsOf(B, v))) return { v: `COALESCE(${a}.${V(v)}, ${b}.${V(v)})`, t: `(CASE WHEN ${a}.${V(v)} IS NOT NULL THEN ${a}.${T(v)} ELSE ${b}.${T(v)} END)` };
     const [x, y] = [renderRef(side(A, a, v), tagsOf(A, v)), renderRef(side(B, b, v), tagsOf(B, v))];
-    return { v: `COALESCE(${x.v}, ${y.v})`, t: `COALESCE(${x.t}, ${y.t})` };
+    return { v: `COALESCE(${x.v}, ${y.v})`, t: `(CASE WHEN ${x.v} IS NOT NULL THEN ${x.t} ELSE ${y.t} END)` };
   };
   const shown = v => renderRef(ref(v), vars.get(v).tags);
   return { vars, ref, shown };
@@ -640,6 +640,8 @@ const fieldsOf = (h, e) => ({ v: `${h}.v`, t: `${h}.t`, ...(e.n ? { n: `${h}.n` 
 const ebv = e => (e.ebv ? e.ebv : dialect && !e.b ? dialect.ebv(e) : e.b ? e.b : e.s ? bind(e.s, h => ebv(fieldsOf(h, e)))
   : `(CASE WHEN ${e.t} = ${lit(X('boolean'))} THEN ${e.v} IN ('true', '1') WHEN ${isNumT(e.t)} THEN TRY_CAST(${e.v} AS DOUBLE) <> 0 WHEN ${e.t} = ${lit(X('string'))} OR ${e.t} LIKE '@%' THEN length(${e.v}) > 0 END)`);
 const asTerm = e => (e.b ? { v: `(CASE WHEN ${e.b} THEN 'true' WHEN NOT (${e.b}) THEN 'false' END)`, t: `(CASE WHEN (${e.b}) IS NOT NULL THEN ${lit(X('boolean'))} END)` } : e);
+// a term without a value or without a type is an error, which leaves neither
+const settled = ({ v, t }) => ({ v: `(CASE WHEN ${t} IS NOT NULL THEN ${v} END)`, t: `(CASE WHEN ${v} IS NOT NULL THEN ${t} END)` });
 const isStr = e => `(${e.t} = ${lit(X('string'))} OR ${e.t} LIKE '@%')`;
 const strTerm = (v, t = lit(X('string'))) => ({ v, t });
 // two string arguments that a string function accepts together: the second is simple or has the first's language tag
@@ -752,7 +754,7 @@ const compileTerm = (e, resolve, bound) => {
     case 'isblank': return { b: `(${args()[0].t} = 'B')` };
     case 'isliteral': { const [a] = args(); return { b: `(${a.t} NOT IN ('I', 'B'))` }; }
     case 'isnumeric': return { b: isNumT(args()[0].t) };
-    case 'str': { const [a] = args(); return strTerm(a.v, `(CASE WHEN ${a.v} IS NOT NULL AND ${a.t} <> 'B' THEN ${lit(X('string'))} END)`); }
+    case 'str': { const [a] = args(); return settled(strTerm(a.v, `(CASE WHEN ${a.t} <> 'B' THEN ${lit(X('string'))} END)`)); }
     case 'lang': { const [a] = args(); return strTerm(`(CASE WHEN ${a.t} LIKE '@%' THEN substr(${a.t}, 2) WHEN ${a.t} NOT IN ('I', 'B') THEN '' END)`); }
     case 'datatype': { const [a] = args(); return { v: `(CASE WHEN ${a.t} LIKE '@%' THEN ${lit('http://www.w3.org/1999/02/22-rdf-syntax-ns#langString')} WHEN ${a.t} NOT IN ('I', 'B') THEN ${a.t} END)`, t: "'I'" }; }
     case 'iri': case 'uri': {
@@ -760,7 +762,7 @@ const compileTerm = (e, resolve, bound) => {
       const base = currentCtx.baseIRI;
       const v = base ? `(CASE WHEN regexp_matches(${a.v}, '^[A-Za-z][A-Za-z0-9+.-]*:') THEN ${a.v} ELSE ${lit(base.replace(/[^/]*$/, ''))} || ${a.v} END)` : a.v;
       // a string with characters that no IRI has is an error
-      return { v, t: `(CASE WHEN ${a.t} = 'I' OR (${a.t} = ${lit(X('string'))} AND regexp_full_match(${a.v}, ${lit(IRI_CHARS)})) THEN 'I' END)` };
+      return settled({ v, t: `(CASE WHEN ${a.t} = 'I' OR (${a.t} = ${lit(X('string'))} AND regexp_full_match(${a.v}, ${lit(IRI_CHARS)})) THEN 'I' END)` });
     }
     case 'contains': { const [a, b] = args(); return { b: `(CASE WHEN ${compat(a, b)} THEN contains(${a.v}, ${b.v}) END)` }; }
     case 'strstarts': { const [a, b] = args(); return { b: `(CASE WHEN ${compat(a, b)} THEN starts_with(${a.v}, ${b.v}) END)` }; }
@@ -845,8 +847,8 @@ const compileTerm = (e, resolve, bound) => {
     case 'encode_for_uri': { const [a] = args(); return strTerm(`url_encode(${a.v})`); }
     case 'langmatches': { const [a, b] = args(); return { b: `(CASE WHEN ${b.v} = '*' THEN ${a.v} <> '' ELSE lower(${a.v}) = lower(${b.v}) OR starts_with(lower(${a.v}), lower(${b.v}) || '-') END)` }; }
     case 'seconds': { const [a] = args(); return numTerm(`(epoch_ms(TRY_CAST(${a.v} AS TIMESTAMP)) % 60000) / 1000.0`, lit(X('decimal'))); }
-    case 'strlang': { const [a, l] = args(); return { v: `(CASE WHEN ${a.t} = ${lit(X('string'))} THEN ${a.v} END)`, t: `(CASE WHEN ${a.t} = ${lit(X('string'))} AND ${isStr(l)} AND regexp_full_match(${l.v}, '[A-Za-z]+(-[A-Za-z0-9]+)*') THEN '@' || lower(${l.v}) END)` }; }
-    case 'strdt': { const [a, d] = args(); return { v: `(CASE WHEN ${a.t} = ${lit(X('string'))} THEN ${a.v} END)`, t: `(CASE WHEN ${a.t} = ${lit(X('string'))} AND ${d.t} = 'I' AND contains(${d.v}, ':') THEN ${d.v} END)` }; }
+    case 'strlang': { const [a, l] = args(); return settled({ v: a.v, t: `(CASE WHEN ${a.t} = ${lit(X('string'))} AND ${isStr(l)} AND regexp_full_match(${l.v}, '[A-Za-z]+(-[A-Za-z0-9]+)*') THEN '@' || lower(${l.v}) END)` }); }
+    case 'strdt': { const [a, d] = args(); return settled({ v: a.v, t: `(CASE WHEN ${a.t} = ${lit(X('string'))} AND ${d.t} = 'I' AND contains(${d.v}, ':') THEN ${d.v} END)` }); }
     case 'uuid': return { v: `('urn:uuid:' || CAST(gen_random_uuid() AS VARCHAR))`, t: "'I'" };
     case 'struuid': return strTerm('CAST(gen_random_uuid() AS VARCHAR)');
     case 'rand': return numTerm('random()', lit(X('double')));
@@ -861,7 +863,7 @@ const compileTerm = (e, resolve, bound) => {
       const v = `(CASE WHEN ${z} = '' THEN NULL WHEN ${z} = 'Z' THEN 'PT0S' ELSE (CASE WHEN left(${z}, 1) = '-' THEN '-' ELSE '' END) || 'PT'
         || (CASE WHEN ${h} > 0 THEN CAST(${h} AS VARCHAR) || 'H' ELSE '' END) || (CASE WHEN ${m} > 0 THEN CAST(${m} AS VARCHAR) || 'M' ELSE '' END)
         || (CASE WHEN ${h} = 0 AND ${m} = 0 THEN '0S' ELSE '' END) END)`;
-      return { v, t: `(CASE WHEN ${a.t} = ${lit(X('dateTime'))} AND ${z} <> '' THEN ${lit(X('dayTimeDuration'))} END)` };
+      return settled({ v, t: `(CASE WHEN ${a.t} = ${lit(X('dateTime'))} AND ${z} <> '' THEN ${lit(X('dayTimeDuration'))} END)` });
     }
     // EXISTS { P }: P has a solution compatible with the current one (its bound variables agree)
     case 'exists': case 'notexists': { const ex = existsSql(e, resolve); return { b: op === 'exists' ? ex : `(NOT ${ex})` }; }
@@ -1150,7 +1152,7 @@ const selectQuery = (ctx, q) => {
     const graphKeys = [...R.vars.keys()].filter(isGraphKey).map(k => ({ name: k, e: varRef(R, a, k) }));
     const keys = [...graphKeys, ...(q.group ?? []).map(g => {
       if (g.expression.termType === 'Variable' && !g.variable) return { name: g.expression.value, e: varRef(R, a, g.expression.value) };
-      return { name: g.variable?.value ?? `__key${fresh('')}`, e: asTerm(compileExpr(g.expression, v => varRef(R, a, v))) };
+      return { name: g.variable?.value ?? `__key${fresh('')}`, e: (e => (dialect || e.b ? asTerm(e) : settled(e)))(compileExpr(g.expression, v => varRef(R, a, v))) };
     })];
     const aggCols = aggs.map(ag => ({ name: aggKey(ag), e: aggregateSql({ ...ag, vars: R.vars.keys() }, v => varRef(R, a, v)) }));
     const cols = [...keys, ...aggCols];

@@ -17,6 +17,7 @@
     "test:sparql": "node test/sparql.js",
     "test:random": "node test/differential.js",
     "test:security": "node test/security.js",
+    "test:cases": "node test/cases.js",
     "test:squirreling": "node test/sparql.js sparql11 squirreling && node test/sparql.js sparql10 squirreling && node test/differential.js 60 11 squirreling && node test/security.js squirreling"
   },
   "dependencies": {
