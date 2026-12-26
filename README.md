@@ -91,6 +91,7 @@ npm run test:r2rml
 npm run test:sparql            # SPARQL 1.1; `node test/sparql.js sparql10` for 1.0
 npm run test:random -- 300 11  # rounds, seed
 npm run test:security
+npm run test:cases             # hand-written queries, on both dialects
 ```
 
 The random test builds small tables with nulls, Unicode, numbers of every kind, dates and IRIs that need escaping, an R2RML mapping over them and the same RDF built directly in JavaScript, and checks that both engines give the same answers. It leaves out a few cases where Oxigraph and the specification differ:

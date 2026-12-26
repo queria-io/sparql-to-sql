@@ -506,9 +506,9 @@ const merged = (A, B, a, b, rightNullable = false) => {
   const ref = v => {
     if (!both(v) || narrowed(v)) return A.vars.has(v) ? side(A, a, v) : side(B, b, v);
     if (!A.vars.get(v).nullable) return side(A, a, v);
-    if (sameRaw(tagsOf(A, v), tagsOf(B, v))) return { v: `COALESCE(${a}.${V(v)}, ${b}.${V(v)})`, t: `COALESCE(${a}.${T(v)}, ${b}.${T(v)})` };
+    if (sameRaw(tagsOf(A, v), tagsOf(B, v))) return { v: `COALESCE(${a}.${V(v)}, ${b}.${V(v)})`, t: `(CASE WHEN ${a}.${V(v)} IS NOT NULL THEN ${a}.${T(v)} ELSE ${b}.${T(v)} END)` };
     const [x, y] = [renderRef(side(A, a, v), tagsOf(A, v)), renderRef(side(B, b, v), tagsOf(B, v))];
-    return { v: `COALESCE(${x.v}, ${y.v})`, t: `COALESCE(${x.t}, ${y.t})` };
+    return { v: `COALESCE(${x.v}, ${y.v})`, t: `(CASE WHEN ${x.v} IS NOT NULL THEN ${x.t} ELSE ${y.t} END)` };
   };
   const shown = v => renderRef(ref(v), vars.get(v).tags);
   return { vars, ref, shown };
@@ -627,7 +627,7 @@ const values = (vals, other = null) => {
 // ---------- expressions ----------
 // compiled expression: { v, t } (a term) or { b } (an SQL boolean)
 const isNumT = t => `${t} IN (${inList(NUMERIC)})`;
-const num = e => (dialect ? dialect.sortNumber(asTerm(e)) : e.n ? e.n : e.b ? `(CASE WHEN ${e.b} THEN 1 ELSE 0 END)` : `(CASE WHEN ${isNumT(e.t)} THEN TRY_CAST(${e.v} AS DOUBLE) END)`);
+const num = e => (e.n ? e.n : e.b ? `(CASE WHEN ${e.b} THEN 1 ELSE 0 END)` : `(CASE WHEN ${isNumT(e.t)} THEN TRY_CAST(${e.v} AS DOUBLE) END)`);
 // Bind a value once and use it many times in a larger expression. Operators repeat their arguments (a value, its type,
 // its numeric value), so without this the SQL would grow exponentially with the depth of an expression.
 const bind = (value, body) => { const h = fresh('__h'); return `list_transform([${value}], lambda ${h}: ${body(h)})[1]`; };
@@ -640,6 +640,8 @@ const fieldsOf = (h, e) => ({ v: `${h}.v`, t: `${h}.t`, ...(e.n ? { n: `${h}.n` 
 const ebv = e => (e.ebv ? e.ebv : dialect && !e.b ? dialect.ebv(e) : e.b ? e.b : e.s ? bind(e.s, h => ebv(fieldsOf(h, e)))
   : `(CASE WHEN ${e.t} = ${lit(X('boolean'))} THEN ${e.v} IN ('true', '1') WHEN ${isNumT(e.t)} THEN TRY_CAST(${e.v} AS DOUBLE) <> 0 WHEN ${e.t} = ${lit(X('string'))} OR ${e.t} LIKE '@%' THEN length(${e.v}) > 0 END)`);
 const asTerm = e => (e.b ? { v: `(CASE WHEN ${e.b} THEN 'true' WHEN NOT (${e.b}) THEN 'false' END)`, t: `(CASE WHEN (${e.b}) IS NOT NULL THEN ${lit(X('boolean'))} END)` } : e);
+// a term without a value or without a type is an error, which leaves neither
+const settled = ({ v, t }) => ({ v: `(CASE WHEN ${t} IS NOT NULL THEN ${v} END)`, t: `(CASE WHEN ${v} IS NOT NULL THEN ${t} END)` });
 const isStr = e => `(${e.t} = ${lit(X('string'))} OR ${e.t} LIKE '@%')`;
 const strTerm = (v, t = lit(X('string'))) => ({ v, t });
 // two string arguments that a string function accepts together: the second is simple or has the first's language tag
@@ -752,7 +754,7 @@ const compileTerm = (e, resolve, bound) => {
     case 'isblank': return { b: `(${args()[0].t} = 'B')` };
     case 'isliteral': { const [a] = args(); return { b: `(${a.t} NOT IN ('I', 'B'))` }; }
     case 'isnumeric': return { b: isNumT(args()[0].t) };
-    case 'str': { const [a] = args(); return strTerm(a.v, `(CASE WHEN ${a.v} IS NOT NULL AND ${a.t} <> 'B' THEN ${lit(X('string'))} END)`); }
+    case 'str': { const [a] = args(); return settled(strTerm(a.v, `(CASE WHEN ${a.t} <> 'B' THEN ${lit(X('string'))} END)`)); }
     case 'lang': { const [a] = args(); return strTerm(`(CASE WHEN ${a.t} LIKE '@%' THEN substr(${a.t}, 2) WHEN ${a.t} NOT IN ('I', 'B') THEN '' END)`); }
     case 'datatype': { const [a] = args(); return { v: `(CASE WHEN ${a.t} LIKE '@%' THEN ${lit('http://www.w3.org/1999/02/22-rdf-syntax-ns#langString')} WHEN ${a.t} NOT IN ('I', 'B') THEN ${a.t} END)`, t: "'I'" }; }
     case 'iri': case 'uri': {
@@ -760,7 +762,7 @@ const compileTerm = (e, resolve, bound) => {
       const base = currentCtx.baseIRI;
       const v = base ? `(CASE WHEN regexp_matches(${a.v}, '^[A-Za-z][A-Za-z0-9+.-]*:') THEN ${a.v} ELSE ${lit(base.replace(/[^/]*$/, ''))} || ${a.v} END)` : a.v;
       // a string with characters that no IRI has is an error
-      return { v, t: `(CASE WHEN ${a.t} = 'I' OR (${a.t} = ${lit(X('string'))} AND regexp_full_match(${a.v}, ${lit(IRI_CHARS)})) THEN 'I' END)` };
+      return settled({ v, t: `(CASE WHEN ${a.t} = 'I' OR (${a.t} = ${lit(X('string'))} AND regexp_full_match(${a.v}, ${lit(IRI_CHARS)})) THEN 'I' END)` });
     }
     case 'contains': { const [a, b] = args(); return { b: `(CASE WHEN ${compat(a, b)} THEN contains(${a.v}, ${b.v}) END)` }; }
     case 'strstarts': { const [a, b] = args(); return { b: `(CASE WHEN ${compat(a, b)} THEN starts_with(${a.v}, ${b.v}) END)` }; }
@@ -781,7 +783,14 @@ const compileTerm = (e, resolve, bound) => {
       const same = xs.slice(1).map(x => `${x.t} = ${xs[0].t}`).join(' AND ') || 'true';
       return { v: `(CASE WHEN ${ok} THEN ${xs.map(x => x.v).join(' || ')} END)`, t: `(CASE WHEN ${ok} THEN (CASE WHEN ${same} THEN ${xs[0].t} ELSE ${lit(X('string'))} END) END)` };
     }
-    case 'substr': { const [a, s, l] = args(); return { v: l ? `substr(${a.v}, CAST(${num(s)} AS BIGINT), CAST(${num(l)} AS BIGINT))` : `substr(${a.v}, CAST(${num(s)} AS BIGINT))`, t: a.t }; }
+    // XPath keeps the positions from round(s) up to round(s) + round(l), where a start before the string uses up some of the length
+    case 'substr': {
+      const [a, s, l] = args();
+      const [from, length] = [s, l].map(x => x && `CAST(floor(${num(x)} + 0.5) AS BIGINT)`);
+      const start = `greatest(${from}, 1)`;
+      const ok = `${isStr(a)} AND ${num(s)} IS NOT NULL${l ? ` AND ${num(l)} IS NOT NULL` : ''}`;
+      return { v: `(CASE WHEN ${ok} THEN substr(${a.v}, ${start}${l ? `, greatest(${from} + ${length} - ${start}, 0)` : ''}) END)`, t: `(CASE WHEN ${ok} THEN ${a.t} END)` };
+    }
     case 'abs': case 'ceil': case 'floor': case 'round': { const [a] = args(); return numTerm(`${op}(${num(a)})`, a.t); }
     case 'year': case 'month': case 'day': case 'hours': case 'minutes': {
       const [a] = args(); const part = { hours: 'hour', minutes: 'minute' }[op] ?? op;
@@ -841,12 +850,12 @@ const compileTerm = (e, resolve, bound) => {
         t: `(CASE WHEN ${compat(a, b)} THEN (CASE WHEN ${at} > 0 THEN ${a.t} ELSE ${lit(X('string'))} END) END)` };
     }
     case 'replace': { const [a, p, r, f] = args(); return { v: `(CASE WHEN ${isStr(a)} THEN regexp_replace(${a.v}, ${p.v}, regexp_replace(${r.v}, '\\$(\\d)', '\\\\\\1', 'g'), 'g' || ${f ? f.v : "''"}) END)`, t: `(CASE WHEN ${isStr(a)} THEN ${a.t} END)` }; }
-    case 'md5': case 'sha1': case 'sha256': { const [a] = args(); return strTerm(`${op}(${a.v})`); }
-    case 'encode_for_uri': { const [a] = args(); return strTerm(`url_encode(${a.v})`); }
+    case 'md5': case 'sha1': case 'sha256': { const [a] = args(); return strTerm(`(CASE WHEN ${isStr(a)} THEN ${op}(${a.v}) END)`); }
+    case 'encode_for_uri': { const [a] = args(); return strTerm(`(CASE WHEN ${isStr(a)} THEN url_encode(${a.v}) END)`); }
     case 'langmatches': { const [a, b] = args(); return { b: `(CASE WHEN ${b.v} = '*' THEN ${a.v} <> '' ELSE lower(${a.v}) = lower(${b.v}) OR starts_with(lower(${a.v}), lower(${b.v}) || '-') END)` }; }
     case 'seconds': { const [a] = args(); return numTerm(`(epoch_ms(TRY_CAST(${a.v} AS TIMESTAMP)) % 60000) / 1000.0`, lit(X('decimal'))); }
-    case 'strlang': { const [a, l] = args(); return { v: `(CASE WHEN ${a.t} = ${lit(X('string'))} THEN ${a.v} END)`, t: `(CASE WHEN ${a.t} = ${lit(X('string'))} AND ${isStr(l)} AND regexp_full_match(${l.v}, '[A-Za-z]+(-[A-Za-z0-9]+)*') THEN '@' || lower(${l.v}) END)` }; }
-    case 'strdt': { const [a, d] = args(); return { v: `(CASE WHEN ${a.t} = ${lit(X('string'))} THEN ${a.v} END)`, t: `(CASE WHEN ${a.t} = ${lit(X('string'))} AND ${d.t} = 'I' AND contains(${d.v}, ':') THEN ${d.v} END)` }; }
+    case 'strlang': { const [a, l] = args(); return settled({ v: a.v, t: `(CASE WHEN ${a.t} = ${lit(X('string'))} AND ${isStr(l)} AND regexp_full_match(${l.v}, '[A-Za-z]+(-[A-Za-z0-9]+)*') THEN '@' || lower(${l.v}) END)` }); }
+    case 'strdt': { const [a, d] = args(); return settled({ v: a.v, t: `(CASE WHEN ${a.t} = ${lit(X('string'))} AND ${d.t} = 'I' AND contains(${d.v}, ':') THEN ${d.v} END)` }); }
     case 'uuid': return { v: `('urn:uuid:' || CAST(gen_random_uuid() AS VARCHAR))`, t: "'I'" };
     case 'struuid': return strTerm('CAST(gen_random_uuid() AS VARCHAR)');
     case 'rand': return numTerm('random()', lit(X('double')));
@@ -861,7 +870,7 @@ const compileTerm = (e, resolve, bound) => {
       const v = `(CASE WHEN ${z} = '' THEN NULL WHEN ${z} = 'Z' THEN 'PT0S' ELSE (CASE WHEN left(${z}, 1) = '-' THEN '-' ELSE '' END) || 'PT'
         || (CASE WHEN ${h} > 0 THEN CAST(${h} AS VARCHAR) || 'H' ELSE '' END) || (CASE WHEN ${m} > 0 THEN CAST(${m} AS VARCHAR) || 'M' ELSE '' END)
         || (CASE WHEN ${h} = 0 AND ${m} = 0 THEN '0S' ELSE '' END) END)`;
-      return { v, t: `(CASE WHEN ${a.t} = ${lit(X('dateTime'))} AND ${z} <> '' THEN ${lit(X('dayTimeDuration'))} END)` };
+      return settled({ v, t: `(CASE WHEN ${a.t} = ${lit(X('dateTime'))} AND ${z} <> '' THEN ${lit(X('dayTimeDuration'))} END)` });
     }
     // EXISTS { P }: P has a solution compatible with the current one (its bound variables agree)
     case 'exists': case 'notexists': { const ex = existsSql(e, resolve); return { b: op === 'exists' ? ex : `(NOT ${ex})` }; }
@@ -882,6 +891,13 @@ const existsSql = (e, resolve) => {
   });
   return `EXISTS (SELECT 1 FROM (${B.sql}) AS ${x}${conds.length ? ' WHERE ' + conds.join(' AND ') : ''})`;
 };
+
+// ---------- order ----------
+// unbound, blank nodes, IRIs, then literals. The specification leaves the order between kinds of literals open:
+// here strings and other text, then numbers by value and date-times by the instant
+const sortNumber = e => (dialect ? dialect.sortNumber(e)
+  : `COALESCE(${num(e)}, CASE WHEN ${e.t} = ${lit(X('dateTime'))} THEN epoch(TRY_CAST(${e.v} AS TIMESTAMPTZ)) END)`);
+const orderKeys = (e, dir) => [`(CASE WHEN ${e.v} IS NULL OR ${e.t} IS NULL THEN NULL WHEN ${e.t} = 'B' THEN 1 WHEN ${e.t} = 'I' THEN 2 ELSE 3 END)`, sortNumber(e), e.v].map(k => `${k} ${dir}`).join(', ');
 
 // ---------- aggregates ----------
 const aggKey = a => `__agg_${JSON.stringify([a.aggregation, a.distinct, a.separator, a.expression]).replace(/[^A-Za-z0-9]/g, '').slice(0, 40)}_${hash(JSON.stringify(a))}`;
@@ -931,7 +947,7 @@ const aggregateSql = (agg0, resolve) => {
     case 'min': case 'max': {
       const f = agg.aggregation.toLowerCase();
       // the term itself, in ORDER BY order: blank nodes, IRIs, numbers by value, other literals by lexical form
-      const key = `struct_pack(k := CASE WHEN ${x.t} = 'B' THEN 1 WHEN ${x.t} = 'I' THEN 2 WHEN ${num(x)} IS NOT NULL THEN 3 ELSE 4 END, n := COALESCE(${num(x)}, 0), s := ${x.v})`;
+      const key = `struct_pack(k := CASE WHEN ${x.t} = 'B' THEN 1 WHEN ${x.t} = 'I' THEN 2 WHEN ${num(x)} IS NOT NULL THEN 3 ELSE 4 END, n := COALESCE(${sortNumber(x)}, 0), s := ${x.v})`;
       return { v: `${f}_by(${x.v}, ${key})`, t: `${f}_by(${x.t}, ${key})` };
     }
     // any value is allowed; take the smallest so that answers do not change between runs
@@ -1136,7 +1152,7 @@ const selectQuery = (ctx, q) => {
   let R = groupPattern(ctx, q.where ?? []);
   const items = q.variables ?? [];
   const star = items.length === 1 && items[0].value === '*';
-  const aggs = [...collectAggs(items.map(i => i.expression).filter(Boolean)), ...collectAggs(q.having ?? [])];
+  const aggs = [...collectAggs(items.map(i => i.expression).filter(Boolean)), ...collectAggs(q.having ?? []), ...collectAggs((q.order ?? []).map(o => o.expression))];
   const grouped = Boolean(q.group) || aggs.length > 0;
   if (grouped) {
     // without GROUP BY, a subquery inside GRAPH ?g has one group per graph, even an empty one
@@ -1150,7 +1166,7 @@ const selectQuery = (ctx, q) => {
     const graphKeys = [...R.vars.keys()].filter(isGraphKey).map(k => ({ name: k, e: varRef(R, a, k) }));
     const keys = [...graphKeys, ...(q.group ?? []).map(g => {
       if (g.expression.termType === 'Variable' && !g.variable) return { name: g.expression.value, e: varRef(R, a, g.expression.value) };
-      return { name: g.variable?.value ?? `__key${fresh('')}`, e: asTerm(compileExpr(g.expression, v => varRef(R, a, v))) };
+      return { name: g.variable?.value ?? `__key${fresh('')}`, e: (e => (dialect || e.b ? asTerm(e) : settled(e)))(compileExpr(g.expression, v => varRef(R, a, v))) };
     })];
     const aggCols = aggs.map(ag => ({ name: aggKey(ag), e: aggregateSql({ ...ag, vars: R.vars.keys() }, v => varRef(R, a, v)) }));
     const cols = [...keys, ...aggCols];
@@ -1170,26 +1186,27 @@ const selectQuery = (ctx, q) => {
   const out = [...keysOut, ...(star ? [...R.vars.keys()].filter(v => !v.startsWith('__')) : items.map(i => (i.variable ? i.variable.value : i.value)))];
   const a = fresh('s');
   const projected = { vars: new Map(out.map(v => [v, { nullable: true, tags: R_TAGS }])) };
-  const order = (q.order ?? []).map(o => {
-    const e = asTerm(compileExpr(o.expression, v => (q.distinct ? varRef(projected, a, v) : varRef(R, a, v))));
-    const dir = o.descending ? 'DESC NULLS LAST' : 'ASC NULLS FIRST';
-    return `${num(e)} ${dir}, ${e.v} ${dir}`;
-  });
+  const orderBy = resolve => (q.order ?? []).map(o => orderKeys(asTerm(compileExpr(o.expression, resolve)), o.descending ? 'DESC NULLS LAST' : 'ASC NULLS FIRST')).join(', ');
+  // whether the order needs a value that the query does not return
+  let more = false;
+  const order = orderBy(v => { more ||= R.vars.has(v) && !out.includes(v); return varRef(R, a, v); });
   // a value whose type could not be worked out is an error, so the variable is unbound
   const sel = out.flatMap(v => (R.vars.has(v) ? (r => [`(CASE WHEN ${r.t} IS NOT NULL THEN ${r.v} END) AS ${V(v)}`, `(CASE WHEN ${r.v} IS NOT NULL THEN ${r.t} END) AS ${T(v)}`])(varRef(R, a, v)) : [`${NULL_TEXT()} AS ${V(v)}`, `${NULL_TEXT()} AS ${T(v)}`]));
-  let sql = `SELECT ${q.distinct || q.reduced ? 'DISTINCT ' : ''}${sel.join(', ') || '1 AS "_"'} FROM (${R.sql}) AS ${a}`;
-  if (order.length) sql = q.distinct
-    ? `SELECT * FROM (${sql}) AS ${a} ORDER BY ${order.join(', ')}` : `${sql} ORDER BY ${order.join(', ')}`;
-  if (keysOut.length && (q.limit !== undefined || q.offset)) {
+  const dedupe = q.distinct || q.reduced, perGraph = keysOut.length && (q.limit !== undefined || q.offset);
+  let sql = `SELECT ${dedupe ? 'DISTINCT ' : ''}${sel.join(', ') || '1 AS "_"'} FROM (${R.sql}) AS ${a}`;
+  let sorted = order && orderBy(v => varRef(projected, a, v));
+  if (order && more && (dedupe || perGraph)) {
+    // number the solutions while every value is there; a repeated solution keeps its first place
+    const names = out.flatMap(v => [V(v), T(v)]).join(', ');
+    sql = `SELECT ${sel.join(', ')}, ROW_NUMBER() OVER (ORDER BY ${order}) AS "__o" FROM (${R.sql}) AS ${a}`;
+    if (dedupe) sql = `SELECT ${names}, MIN("__o") AS "__o" FROM (${sql}) AS ${a} GROUP BY ${names}`;
+    sorted = '"__o"';
+    if (!perGraph) sql = `SELECT ${names} FROM (${sql}) AS ${a} ORDER BY "__o"`;
+  } else if (order && !perGraph) sql = dedupe ? `SELECT * FROM (${sql}) AS ${a} ORDER BY ${sorted}` : `${sql} ORDER BY ${order}`;
+  if (perGraph) {
     // LIMIT and OFFSET apply within each graph
-    const within = (q.order ?? []).map(o => {
-      const e = asTerm(compileExpr(o.expression, v => varRef(projected, a, v)));
-      const dir = o.descending ? 'DESC NULLS LAST' : 'ASC NULLS FIRST';
-      return `${num(e)} ${dir}, ${e.v} ${dir}`;
-    });
-    const base = `SELECT ${q.distinct || q.reduced ? 'DISTINCT ' : ''}${sel.join(', ')} FROM (${R.sql}) AS ${a}`;
     const from = q.offset ?? 0, to = q.limit !== undefined ? ` AND "__rn" <= ${from + q.limit}` : '';
-    sql = `SELECT ${dialect ? out.flatMap(v => [V(v), T(v)]).join(', ') : '* EXCLUDE ("__rn")'} FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY ${keysOut.flatMap(k => [`${a}.${V(k)}`, `${a}.${T(k)}`]).join(', ')}${within.length ? ' ORDER BY ' + within.join(', ') : ''}) AS "__rn" FROM (${base}) AS ${a}) WHERE "__rn" > ${from}${to}`;
+    sql = `SELECT ${out.flatMap(v => [V(v), T(v)]).join(', ')} FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY ${keysOut.flatMap(k => [`${a}.${V(k)}`, `${a}.${T(k)}`]).join(', ')}${order ? ` ORDER BY ${sorted}` : ''}) AS "__rn" FROM (${sql}) AS ${a}) WHERE "__rn" > ${from}${to}`;
     return { sql, vars: new Map(out.map(v => [v, { nullable: true }])) };
   }
   if (q.limit !== undefined) sql += ` LIMIT ${q.limit}`;

@@ -237,9 +237,10 @@ const FUNCTIONS = {
   lcase: a => withString(a, s => s.toLowerCase()),
   // the language tag survives only when every argument has the same one
   concat: (...xs) => (xs.every(x => x && isString(x)) ? term(xs.map(x => x.v).join(''), xs.length && xs.every(x => x.t === xs[0].t) ? xs[0].t : X('string')) : undefined),
-  substr: (a, s, l) => {
-    const [from, length] = [number(s), l === undefined ? undefined : number(l)].map(n => n && Math.floor(toDouble(n) + 0.5));
-    return a && isString(a) && from !== undefined ? term([...a.v].filter((_, i) => i + 1 >= from && (length === undefined || i + 1 < from + length)).join(''), a.t) : undefined;
+  substr: (a, s, ...rest) => {
+    const [from, length] = [s, ...rest].map(x => { const n = x && number(x); return n && Math.floor(toDouble(n) + 0.5); });
+    if (!a || !isString(a) || from === undefined || (rest.length && length === undefined)) return undefined;
+    return term([...a.v].filter((_, i) => i + 1 >= from && (length === undefined || i + 1 < from + length)).join(''), a.t);
   },
   ...Object.fromEntries(['abs', 'ceil', 'floor', 'round'].map(op => [op, a => numeric(a, n => rounded(op, n))])),
   year: a => part(a, 'y'), month: a => part(a, 'mo'), day: a => part(a, 'd'), hours: a => part(a, 'h'), minutes: a => part(a, 'mi'),
@@ -329,7 +330,7 @@ export const aggregate = (name, all, { distinct, separator = ' ' }) => {
     }
     case 'min': case 'max': {
       const rank = x => (x.t === 'B' ? 1 : x.t === 'I' ? 2 : number(x) ? 3 : 4);
-      const cmp = (a, b) => rank(a) - rank(b) || (rank(a) === 3 ? compareNumbers(number(a), number(b)) : 0) || compareText(a.v, b.v);
+      const cmp = (a, b) => rank(a) - rank(b) || (rank(a) === 3 ? compareNumbers(number(a), number(b)) : (sortNumber(a.v, a.t) ?? 0) - (sortNumber(b.v, b.t) ?? 0)) || compareText(a.v, b.v);
       return xs.reduce((a, b) => (a === undefined || (name === 'min' ? cmp(b, a) < 0 : cmp(b, a) > 0) ? b : a), undefined);
     }
     // any value is allowed; take the smallest so that answers do not change between runs
@@ -351,8 +352,8 @@ export const lexicalForm = (value, xsd) => {
   if (xsd === X('dateTime')) return String(value).replace(' ', 'T');
   return String(value);
 };
-/** The number an ORDER BY key sorts by, or null */
-export const sortNumber = (v, t) => { const n = v == null || t == null ? undefined : number({ v, t }); return n ? toDouble(n) : null; };
+/** The number an ORDER BY key sorts by (seconds since 1970 for a date-time), or null */
+export const sortNumber = (v, t) => { const x = v == null || t == null ? undefined : { v, t }, n = number(x), d = x && !n && date(x); return n ? toDouble(n) : d ? d.time / 1e6 : null; };
 export const checkedIri = (v, base) => {
   if (v == null) return null;
   const full = ABSOLUTE.test(v) ? v : (base ?? '') + v;
