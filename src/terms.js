@@ -329,7 +329,7 @@ export const aggregate = (name, all, { distinct, separator = ' ' }) => {
     }
     case 'min': case 'max': {
       const rank = x => (x.t === 'B' ? 1 : x.t === 'I' ? 2 : number(x) ? 3 : 4);
-      const cmp = (a, b) => rank(a) - rank(b) || (rank(a) === 3 ? compareNumbers(number(a), number(b)) : 0) || compareText(a.v, b.v);
+      const cmp = (a, b) => rank(a) - rank(b) || (rank(a) === 3 ? compareNumbers(number(a), number(b)) : (sortNumber(a.v, a.t) ?? 0) - (sortNumber(b.v, b.t) ?? 0)) || compareText(a.v, b.v);
       return xs.reduce((a, b) => (a === undefined || (name === 'min' ? cmp(b, a) < 0 : cmp(b, a) > 0) ? b : a), undefined);
     }
     // any value is allowed; take the smallest so that answers do not change between runs
@@ -351,8 +351,8 @@ export const lexicalForm = (value, xsd) => {
   if (xsd === X('dateTime')) return String(value).replace(' ', 'T');
   return String(value);
 };
-/** The number an ORDER BY key sorts by, or null */
-export const sortNumber = (v, t) => { const n = v == null || t == null ? undefined : number({ v, t }); return n ? toDouble(n) : null; };
+/** The number an ORDER BY key sorts by (seconds since 1970 for a date-time), or null */
+export const sortNumber = (v, t) => { const x = v == null || t == null ? undefined : { v, t }, n = number(x), d = x && !n && date(x); return n ? toDouble(n) : d ? d.time / 1e6 : null; };
 export const checkedIri = (v, base) => {
   if (v == null) return null;
   const full = ABSOLUTE.test(v) ? v : (base ?? '') + v;

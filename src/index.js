@@ -627,7 +627,7 @@ const values = (vals, other = null) => {
 // ---------- expressions ----------
 // compiled expression: { v, t } (a term) or { b } (an SQL boolean)
 const isNumT = t => `${t} IN (${inList(NUMERIC)})`;
-const num = e => (dialect ? dialect.sortNumber(asTerm(e)) : e.n ? e.n : e.b ? `(CASE WHEN ${e.b} THEN 1 ELSE 0 END)` : `(CASE WHEN ${isNumT(e.t)} THEN TRY_CAST(${e.v} AS DOUBLE) END)`);
+const num = e => (e.n ? e.n : e.b ? `(CASE WHEN ${e.b} THEN 1 ELSE 0 END)` : `(CASE WHEN ${isNumT(e.t)} THEN TRY_CAST(${e.v} AS DOUBLE) END)`);
 // Bind a value once and use it many times in a larger expression. Operators repeat their arguments (a value, its type,
 // its numeric value), so without this the SQL would grow exponentially with the depth of an expression.
 const bind = (value, body) => { const h = fresh('__h'); return `list_transform([${value}], lambda ${h}: ${body(h)})[1]`; };
@@ -885,6 +885,13 @@ const existsSql = (e, resolve) => {
   return `EXISTS (SELECT 1 FROM (${B.sql}) AS ${x}${conds.length ? ' WHERE ' + conds.join(' AND ') : ''})`;
 };
 
+// ---------- order ----------
+// unbound, blank nodes, IRIs, then literals. The specification leaves the order between kinds of literals open:
+// here strings and other text, then numbers by value and date-times by the instant
+const sortNumber = e => (dialect ? dialect.sortNumber(e)
+  : `COALESCE(${num(e)}, CASE WHEN ${e.t} = ${lit(X('dateTime'))} THEN epoch(TRY_CAST(${e.v} AS TIMESTAMPTZ)) END)`);
+const orderKeys = (e, dir) => [`(CASE WHEN ${e.v} IS NULL OR ${e.t} IS NULL THEN NULL WHEN ${e.t} = 'B' THEN 1 WHEN ${e.t} = 'I' THEN 2 ELSE 3 END)`, sortNumber(e), e.v].map(k => `${k} ${dir}`).join(', ');
+
 // ---------- aggregates ----------
 const aggKey = a => `__agg_${JSON.stringify([a.aggregation, a.distinct, a.separator, a.expression]).replace(/[^A-Za-z0-9]/g, '').slice(0, 40)}_${hash(JSON.stringify(a))}`;
 const hash = s => [...s].reduce((h, c) => (h * 31 + c.charCodeAt(0)) >>> 0, 7).toString(36);
@@ -933,7 +940,7 @@ const aggregateSql = (agg0, resolve) => {
     case 'min': case 'max': {
       const f = agg.aggregation.toLowerCase();
       // the term itself, in ORDER BY order: blank nodes, IRIs, numbers by value, other literals by lexical form
-      const key = `struct_pack(k := CASE WHEN ${x.t} = 'B' THEN 1 WHEN ${x.t} = 'I' THEN 2 WHEN ${num(x)} IS NOT NULL THEN 3 ELSE 4 END, n := COALESCE(${num(x)}, 0), s := ${x.v})`;
+      const key = `struct_pack(k := CASE WHEN ${x.t} = 'B' THEN 1 WHEN ${x.t} = 'I' THEN 2 WHEN ${num(x)} IS NOT NULL THEN 3 ELSE 4 END, n := COALESCE(${sortNumber(x)}, 0), s := ${x.v})`;
       return { v: `${f}_by(${x.v}, ${key})`, t: `${f}_by(${x.t}, ${key})` };
     }
     // any value is allowed; take the smallest so that answers do not change between runs
@@ -1138,7 +1145,7 @@ const selectQuery = (ctx, q) => {
   let R = groupPattern(ctx, q.where ?? []);
   const items = q.variables ?? [];
   const star = items.length === 1 && items[0].value === '*';
-  const aggs = [...collectAggs(items.map(i => i.expression).filter(Boolean)), ...collectAggs(q.having ?? [])];
+  const aggs = [...collectAggs(items.map(i => i.expression).filter(Boolean)), ...collectAggs(q.having ?? []), ...collectAggs((q.order ?? []).map(o => o.expression))];
   const grouped = Boolean(q.group) || aggs.length > 0;
   if (grouped) {
     // without GROUP BY, a subquery inside GRAPH ?g has one group per graph, even an empty one
@@ -1172,26 +1179,27 @@ const selectQuery = (ctx, q) => {
   const out = [...keysOut, ...(star ? [...R.vars.keys()].filter(v => !v.startsWith('__')) : items.map(i => (i.variable ? i.variable.value : i.value)))];
   const a = fresh('s');
   const projected = { vars: new Map(out.map(v => [v, { nullable: true, tags: R_TAGS }])) };
-  const order = (q.order ?? []).map(o => {
-    const e = asTerm(compileExpr(o.expression, v => (q.distinct ? varRef(projected, a, v) : varRef(R, a, v))));
-    const dir = o.descending ? 'DESC NULLS LAST' : 'ASC NULLS FIRST';
-    return `${num(e)} ${dir}, ${e.v} ${dir}`;
-  });
+  const orderBy = resolve => (q.order ?? []).map(o => orderKeys(asTerm(compileExpr(o.expression, resolve)), o.descending ? 'DESC NULLS LAST' : 'ASC NULLS FIRST')).join(', ');
+  // whether the order needs a value that the query does not return
+  let more = false;
+  const order = orderBy(v => { more ||= R.vars.has(v) && !out.includes(v); return varRef(R, a, v); });
   // a value whose type could not be worked out is an error, so the variable is unbound
   const sel = out.flatMap(v => (R.vars.has(v) ? (r => [`(CASE WHEN ${r.t} IS NOT NULL THEN ${r.v} END) AS ${V(v)}`, `(CASE WHEN ${r.v} IS NOT NULL THEN ${r.t} END) AS ${T(v)}`])(varRef(R, a, v)) : [`${NULL_TEXT()} AS ${V(v)}`, `${NULL_TEXT()} AS ${T(v)}`]));
-  let sql = `SELECT ${q.distinct || q.reduced ? 'DISTINCT ' : ''}${sel.join(', ') || '1 AS "_"'} FROM (${R.sql}) AS ${a}`;
-  if (order.length) sql = q.distinct
-    ? `SELECT * FROM (${sql}) AS ${a} ORDER BY ${order.join(', ')}` : `${sql} ORDER BY ${order.join(', ')}`;
-  if (keysOut.length && (q.limit !== undefined || q.offset)) {
+  const dedupe = q.distinct || q.reduced, perGraph = keysOut.length && (q.limit !== undefined || q.offset);
+  let sql = `SELECT ${dedupe ? 'DISTINCT ' : ''}${sel.join(', ') || '1 AS "_"'} FROM (${R.sql}) AS ${a}`;
+  let sorted = order && orderBy(v => varRef(projected, a, v));
+  if (order && more && (dedupe || perGraph)) {
+    // number the solutions while every value is there; a repeated solution keeps its first place
+    const names = out.flatMap(v => [V(v), T(v)]).join(', ');
+    sql = `SELECT ${sel.join(', ')}, ROW_NUMBER() OVER (ORDER BY ${order}) AS "__o" FROM (${R.sql}) AS ${a}`;
+    if (dedupe) sql = `SELECT ${names}, MIN("__o") AS "__o" FROM (${sql}) AS ${a} GROUP BY ${names}`;
+    sorted = '"__o"';
+    if (!perGraph) sql = `SELECT ${names} FROM (${sql}) AS ${a} ORDER BY "__o"`;
+  } else if (order && !perGraph) sql = dedupe ? `SELECT * FROM (${sql}) AS ${a} ORDER BY ${sorted}` : `${sql} ORDER BY ${order}`;
+  if (perGraph) {
     // LIMIT and OFFSET apply within each graph
-    const within = (q.order ?? []).map(o => {
-      const e = asTerm(compileExpr(o.expression, v => varRef(projected, a, v)));
-      const dir = o.descending ? 'DESC NULLS LAST' : 'ASC NULLS FIRST';
-      return `${num(e)} ${dir}, ${e.v} ${dir}`;
-    });
-    const base = `SELECT ${q.distinct || q.reduced ? 'DISTINCT ' : ''}${sel.join(', ')} FROM (${R.sql}) AS ${a}`;
     const from = q.offset ?? 0, to = q.limit !== undefined ? ` AND "__rn" <= ${from + q.limit}` : '';
-    sql = `SELECT ${dialect ? out.flatMap(v => [V(v), T(v)]).join(', ') : '* EXCLUDE ("__rn")'} FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY ${keysOut.flatMap(k => [`${a}.${V(k)}`, `${a}.${T(k)}`]).join(', ')}${within.length ? ' ORDER BY ' + within.join(', ') : ''}) AS "__rn" FROM (${base}) AS ${a}) WHERE "__rn" > ${from}${to}`;
+    sql = `SELECT ${out.flatMap(v => [V(v), T(v)]).join(', ')} FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY ${keysOut.flatMap(k => [`${a}.${V(k)}`, `${a}.${T(k)}`]).join(', ')}${order ? ` ORDER BY ${sorted}` : ''}) AS "__rn" FROM (${sql}) AS ${a}) WHERE "__rn" > ${from}${to}`;
     return { sql, vars: new Map(out.map(v => [v, { nullable: true }])) };
   }
   if (q.limit !== undefined) sql += ` LIMIT ${q.limit}`;
