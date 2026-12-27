@@ -149,7 +149,7 @@ export function parse(source, prefixes, base) {
   const namespaces = new Map(Object.entries(prefixes));
   function declarations(defs) {
     for (const def of defs) {
-      const iri = resolve(def.value.value, base);
+      const iri = term(def.value).value;
       if (def.subType === 'base') base = iri;
       else namespaces.set(def.key, iri);
     }
@@ -177,6 +177,7 @@ export function parse(source, prefixes, base) {
     if (t.type === 'path') return { type: 'path', pathType: t.subType, items: t.items.map(term) };
     if (t.type === 'tripleCollection') return term(t.identifier);
     const { value, prefix, langOrIri } = t;
+    if (value?.isWellFormed() === false) throw new Error('Invalid Unicode surrogate pair');
     switch (t.subType) {
       case 'variable': return { termType: 'Variable', value };
       case 'blankNode': return { termType: 'BlankNode', value: t.label.replace(/^e_e_/, 'e_') };
@@ -185,7 +186,6 @@ export function parse(source, prefixes, base) {
         if (!namespaces.has(prefix)) throw new Error(`Unknown prefix: ${prefix}`);
         return named(resolve(namespaces.get(prefix) + value, base));
       case 'literal': {
-        if (!value.isWellFormed()) throw new Error('Invalid Unicode surrogate pair');
         const language = typeof langOrIri === 'string' ? langOrIri : '';
         const datatype = language ? named(RDF + 'langString') : langOrIri ? term(langOrIri) : named(XSD + 'string');
         const shorthand = langOrIri?.loc?.sourceLocationType === 'noMaterialize';

@@ -203,6 +203,11 @@ test('parser: literal escapes are decoded once', () => {
   const plain = String.raw`SELECT * { VALUES ?s { "\\u0041" "\\n" '\"' "\n" } }`;
   assert.equal(translate(q, mapping).sql, translate(plain, mapping).sql);
 });
+test('parser: lone surrogates are syntax errors', () => {
+  for (const q of [String.raw`{ VALUES ?x { <urn:\uD800> } }`, String.raw`{ VALUES ?x { "\uDCA1" } }`, '{ VALUES ?x { <urn:\uD800> } }'])
+    assert.throws(() => translate('SELECT * ' + q, mapping), e => e.constructor === Error);
+  assert.throws(() => translate(String.raw`PREFIX p: <urn:\uD800> SELECT * { VALUES ?x { p:a } }`, mapping), e => e.constructor === Error);
+});
 test('parser: invalid rows and variable reuse are syntax errors', () => {
   for (const q of ['SELECT * { VALUES (?x ?x) { (1) } }', 'SELECT * { VALUES (?a ?b) { (1) } }', 'SELECT * { VALUES (?a) { (1 2) } }',
     'SELECT ?x ?x {}', 'SELECT * { ?s ?p ?o BIND(1 AS ?o) }'])
