@@ -191,7 +191,7 @@ The tests download the W3C suites (`pnpm fetch-tests`) and compare answers as mu
 | --- | --- | --- |
 | R2RML test cases | 62 / 63 | TC0018a: `CHAR(n)` padding (DuckDB has no fixed-length strings) |
 | SPARQL 1.1 query tests | 237 / 242 | `SHA384` and `SHA512` (4, not in DuckDB), `BNODE(str)` (1) |
-| SPARQL 1.0 query tests | 283 / 285 | Term 8 (`+5` is read as `5` by the parser), construct-reification-1 (standalone `[ ... ] .` in a template is `Unsupported`) |
+| SPARQL 1.0 query tests | 285 / 285 | None |
 | Random queries against Oxigraph | 13,200 / 13,200 | None |
 
 With `dialect: 'squirreling'` (the R2RML test cases are written for a SQL database and are not run):
@@ -199,7 +199,7 @@ With `dialect: 'squirreling'` (the R2RML test cases are written for a SQL databa
 | Suite | Result | Not passing |
 | --- | --- | --- |
 | SPARQL 1.1 query tests | 241 / 242 | `BNODE(str)` |
-| SPARQL 1.0 query tests | 283 / 285 | the same two |
+| SPARQL 1.0 query tests | 285 / 285 | None |
 | Random queries against Oxigraph | 13,176 / 13,200 | 24 queries reference an outer variable deep inside `EXISTS` |
 
 ```bash

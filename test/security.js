@@ -121,7 +121,16 @@ test('names: internal and odd names', async () => {
 test('names: a variable named like a property every object has', async () => {
   assert.deepEqual((await run('SELECT * { VALUES (?constructor ?toString) { (UNDEF 1) } }')).results.bindings.map(b => Object.keys(b)), [['toString']]);
 });
-test('syntax the parser cannot read is Unsupported', () => assert.throws(() => translate(`${P}CONSTRUCT { [ ex:p ?n ] . } { ?x ex:name ?n }`, mapping), Unsupported));
+test('parser: standalone property lists create a blank node per solution', async () => {
+  const rows = await rowsOf(translate(`${P}CONSTRUCT { [ ex:p ?n ] . } { ?x ex:name ?n }`, mapping));
+  assert.equal(rows.length, 3);
+  assert.equal(new Set(rows.map(r => r.s)).size, 3);
+  assert.ok(rows.every(r => r.s__t === 'B' && r.p === 'http://e/p'));
+});
+test('parser: ASK matches a property list by the lexical form of its object', async () => {
+  assert.equal((await run('ASK WHERE { [ ex:age 5 ] . }')).boolean, true);
+  assert.equal((await run('ASK WHERE { [ ex:age +5 ] . }')).boolean, false);
+});
 test('names: variables named like lambda parameters', async () => {
   const names = Array.from({ length: 40 }, (_, i) => `h${i}`);
   assert.equal(await count(`SELECT * { ?h1 ex:age ?h2 ${names.slice(3).map(n => `BIND(1 AS ?${n})`).join(' ')} FILTER(((?h2 + 1) + 1) + 1 > 0) BIND(((?h2 + 1) * 2) + 1 AS ?z) }`), 3);
@@ -168,7 +177,7 @@ test('parser: collections and a expand into triples', () => {
 });
 test('parser: depth counts real tokens only', () => {
   const group = n => `SELECT *${'{'.repeat(n)} ?s ?p ?o ${'}'.repeat(n)}`;
-  translate(group(200), mapping);
+  assert.deepEqual(translate(group(200), mapping).vars, ['s', 'p', 'o']);
   const filter = n => `SELECT *{FILTER${'('.repeat(n)}true${')'.repeat(n)}}`;
   assert.equal(translate(filter(199), mapping).sql, translate(filter(1), mapping).sql);
   assert.throws(() => translate(filter(200), mapping), Unsupported);

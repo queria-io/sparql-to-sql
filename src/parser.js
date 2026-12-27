@@ -1,5 +1,5 @@
 // Adapt Traqula's SPARQL 1.1 tree to the terms and patterns used by the SQL translator.
-import { sparql11ParserBuilder } from '@traqula/parser-sparql-1-1';
+import { queryUnitParserBuilder, updateParserBuilder } from '@traqula/parser-sparql-1-1';
 import { AstFactory, completeParseContext, lex, updateNoReuseBlankNodeLabels } from '@traqula/rules-sparql-1-1';
 import { Unsupported } from './errors.js';
 
@@ -13,7 +13,9 @@ const wildcard = Object.create({ termType: 'Wildcard', value: '*' });
 // Share the grammar, but give every parse its own blank node counter and prefix map.
 // Source positions distinguish abbreviated triples and numbers from explicit terms.
 const grammar = lex.sparql11LexerBuilder;
-const parser = sparql11ParserBuilder.build({ tokenVocabulary: grammar.tokenVocabulary, lexerConfig: { positionTracking: 'full' } });
+const config = { tokenVocabulary: grammar.tokenVocabulary, lexerConfig: { positionTracking: 'full' } };
+const parser = queryUnitParserBuilder.build(config);
+let updates;
 let lexer;
 function tokens(source) {
   lexer ??= grammar.build({ positionTracking: 'onlyOffset', skipValidations: true });
@@ -55,36 +57,42 @@ function resolve(iri, base) {
   return base.slice(0, Math.max(base.lastIndexOf('/'), base.lastIndexOf(':')) + 1) + iri;
 }
 
-// Some engines run out of stack below 200 nested expressions. On that path
-// parse inner arguments separately, then substitute them only in expressions.
-function nestedExpressions(source, context, parts) {
+// When the stack runs out below 200 levels, parse inner expressions and
+// graph patterns separately. The placeholders cannot occur in the input.
+function nestedQuery(source, context, parts) {
   let prefix = '__nested';
   while (source.includes(prefix)) prefix += prefix;
+  const save = part => {
+    const name = prefix + parts.size;
+    parts.set(name, part);
+    return '?' + name;
+  };
   const stack = [];
   let start = 0, text = '';
   for (const token of tokens(source)) {
     const { image, startOffset } = token;
-    if (image === '(') {
+    if (image === '(' || image === '{') {
       text += source.slice(start, startOffset + 1);
-      stack.push(text);
+      if (stack.length && image === '{') stack.at(-1).hasGroup = true;
+      stack.push({ outer: text, hasGroup: false });
       start = startOffset + 1;
       text = '';
-    } else if (image === ')' && stack.length) {
+    } else if ((image === ')' || image === '}') && stack.length) {
       text += source.slice(start, startOffset);
       if (stack.length % 24 === 0) {
-        const args = parser.expressionList('(' + text + ')', context).val;
-        text = args.map(arg => {
-          const name = prefix + parts.size;
-          parts.set(name, arg);
-          return '?' + name;
-        }).join(',');
+        if (image === ')') {
+          text = parser.expressionList('(' + text + ')', context).val.map(save).join(',');
+        } else if (stack.at(-1).hasGroup) {
+          const group = parser.groupGraphPattern('{' + text + '}', context);
+          text = 'FILTER(' + save(group) + ')';
+        }
       }
-      text = stack.pop() + text + ')';
+      text = stack.pop().outer + text + image;
       start = startOffset + 1;
     }
   }
   if (!parts.size || stack.length) throw new Unsupported('a query this deeply nested');
-  return parser.queryOrUpdate(text + source.slice(start), context);
+  return parser.queryUnit(text + source.slice(start), context);
 }
 
 export function parse(source, prefixes, base) {
@@ -94,12 +102,17 @@ export function parse(source, prefixes, base) {
   const parts = new Map();
   let ast;
   try {
-    ast = parser.queryOrUpdate(source, context());
+    ast = parser.queryUnit(source, context());
   } catch (e) {
     // With validation disabled, an overlong VALUES row indexes past the variable list.
     if (e instanceof TypeError) throw new Error(e.message, { cause: e });
-    if (!(e instanceof RangeError)) throw e;
-    ast = nestedExpressions(source, context(), parts);
+    if (e instanceof RangeError) ast = nestedQuery(source, context(), parts);
+    else {
+      // Only build the Update grammar on a failed query. Valid updates must
+      // still raise Unsupported, while malformed requests remain syntax errors.
+      updates ??= updateParserBuilder.build(config);
+      try { ast = updates.updateUnit(source, context()); } catch { throw e; }
+    }
   }
   const namespaces = new Map(Object.entries(prefixes));
   for (const def of ast.context ?? []) {
@@ -131,7 +144,7 @@ export function parse(source, prefixes, base) {
         const language = typeof langOrIri === 'string' ? langOrIri : '';
         const datatype = language ? named(RDF + 'langString') : langOrIri ? term(langOrIri) : named(XSD + 'string');
         const shorthand = langOrIri?.loc?.sourceLocationType === 'noMaterialize';
-        return { termType: 'Literal', value: shorthand ? value.replace(/^\+/, '').toLowerCase() : value, language, datatype };
+        return { termType: 'Literal', value: shorthand ? value.toLowerCase() : value, language, datatype };
       }
       default: throw new Error(`Unexpected term: ${t.subType}`);
     }
@@ -202,6 +215,11 @@ export function parse(source, prefixes, base) {
   // Even in permissive mode, BIND cannot reuse a triple variable from a
   // preceding basic pattern or group at this level.
   function patterns(nodes) {
+    // Restore a split group's contents before checking BIND scope.
+    if (parts.size && nodes.length === 1 && nodes[0].subType === 'filter') {
+      const group = parts.get(nodes[0].expression.value);
+      if (group?.subType === 'group') nodes = group.patterns;
+    }
     const result = nodes.map(pattern);
     if (result.some(p => p.type === 'bind')) {
       const bound = new Set();
@@ -233,8 +251,6 @@ export function parse(source, prefixes, base) {
     }
     const from = { default: [], named: [] };
     for (const c of q.datasets.clauses) from[c.clauseType].push(term(c.value));
-    // Keep the public Unsupported result for standalone template nodes.
-    if (q.template?.triples.some(t => t.type === 'tripleCollection')) throw new Unsupported('standalone collection in a CONSTRUCT template');
     return {
       type: 'query', queryType: q.subType.toUpperCase(), base, distinct: q.distinct, reduced: q.reduced,
       variables, template: q.template && triples(q.template.triples), from, where,
