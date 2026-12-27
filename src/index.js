@@ -1,7 +1,7 @@
-// SPARQL -> SQL over R2RML mappings. Pure JS (sparqljs + n3), runs in Workers and browsers.
+// SPARQL -> SQL over R2RML mappings. Pure JS (Traqula + n3), runs in Workers and browsers.
 // The SQL targets DuckDB, or Squirreling with { dialect: 'squirreling' }. Every variable becomes two columns: "<v>" (lexical form) and "<v>__t" (term tag).
 // Tag: 'I' = IRI, 'B' = blank node, '@<lang>' = language-tagged string, otherwise the datatype IRI.
-import { Parser } from 'sparqljs';
+import { parse } from './parser.js';
 import { Parser as TurtleParser } from 'n3';
 import { Unsupported } from './errors.js';
 import { squirreling } from './squirreling.js';
@@ -311,7 +311,7 @@ const matchConstant = (tm, term, alias) => {
   if (tag !== tm.tag) return false;
   if (tm.constant !== undefined) return tm.constant === term.value ? [] : false;
   // compare the column itself when it is text, so Parquet statistics can skip row groups
-  // (sparqljs reads 2.5E0 as "2.5e0"; a SQL double is always written with E)
+  // (the parser reads 2.5E0 as "2.5e0"; a SQL double is always written with E)
   const spelled = (c, v) => (sqlTypeToXsd(tm.types?.[c] ?? 'VARCHAR') === X('double') ? v.replace('e', 'E') : v);
   const eq = (c, v) => (/^VARCHAR/i.test(tm.types?.[c] ?? '') ? `${col(alias, c)} = ${lit(v)}` : `${lexical(col(alias, c), tm.types?.[c])} = ${lit(spelled(c, v))}`);
   if (tm.column !== undefined) return [tm.base === undefined ? eq(tm.column, term.value) : `${templateIri(lexical(col(alias, tm.column), tm.types[tm.column]), tm.base)} = ${lit(term.value)}`];
@@ -1284,24 +1284,6 @@ const renameVariables = q => {
 // Entry point: SPARQL text -> { sql, vars, form }
 const DEFAULT_PREFIXES = { xsd: XSD, rdf: 'http://www.w3.org/1999/02/22-rdf-syntax-ns#', rdfs: 'http://www.w3.org/2000/01/rdf-schema#', owl: 'http://www.w3.org/2002/07/owl#' };
 export const mappingPrefixes = turtle => { const p = {}; new TurtleParser().parse(turtle, null, (k, v) => { p[k] = v.value ?? v; }); return p; };
-// Brackets nested deeper than any hand-written query: the parser's time grows with the square of the depth
-const MAX_DEPTH = 200;
-// counted on the parser's own tokens, so strings, IRIs and comments cannot hide a bracket
-const limitDepth = parser => {
-  const { lexer } = parser;
-  let depth = 0;
-  parser.lexer = Object.create(lexer, { lex: { value() {
-    const token = lexer.lex.call(this);
-    if (['(', '{', '['].includes(this.yytext)) { if (++depth > MAX_DEPTH) unsupported(`brackets nested deeper than ${MAX_DEPTH}`); }
-    else if ([')', '}', ']'].includes(this.yytext)) depth--;
-    return token;
-  } } });
-  return parser;
-};
-// sparqljs fails with a TypeError on a few valid forms, such as { [ ex:p ?o ] . } in a CONSTRUCT template
-const parse = (parser, sparql) => {
-  try { return limitDepth(parser).parse(sparql); } catch (e) { if (e instanceof TypeError) unsupported('syntax the parser cannot read'); throw e; }
-};
 // Running out of stack or string length means the query is too deeply nested, not that something is broken
 export const translate = (...args) => {
   try {
@@ -1313,7 +1295,7 @@ const translateQuery = (sparql, branches, { prefixes = {}, baseIRI, maxSqlLength
   if (name !== 'duckdb' && name !== 'squirreling') throw new TypeError(`unknown dialect: ${name}`);
   dialect = name === 'squirreling' ? squirreling() : null;
   aliasCounter = 0; hiddenCounter = 0; maxSqlLength = limit;
-  const q = parse(new Parser({ skipValidation: true, prefixes: { ...DEFAULT_PREFIXES, ...prefixes }, baseIRI }), sparql);
+  const q = parse(sparql, { ...DEFAULT_PREFIXES, ...prefixes }, baseIRI);
   normalizeIris(q, /^[A-Za-z][A-Za-z0-9+.-]*:\/\/[^/?#]*\//.exec(q.base ?? baseIRI ?? '')?.[0]);
   const names = renameVariables(q);
   const ctx = currentCtx = { branches, baseIRI: q.base ?? baseIRI, dataset: q.from && (q.from.default.length || q.from.named.length) ? { default: q.from.default, named: q.from.named } : undefined };

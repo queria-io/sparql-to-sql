@@ -121,7 +121,16 @@ test('names: internal and odd names', async () => {
 test('names: a variable named like a property every object has', async () => {
   assert.deepEqual((await run('SELECT * { VALUES (?constructor ?toString) { (UNDEF 1) } }')).results.bindings.map(b => Object.keys(b)), [['toString']]);
 });
-test('syntax the parser cannot read is Unsupported', () => assert.throws(() => translate(`${P}CONSTRUCT { [ ex:p ?n ] . } { ?x ex:name ?n }`, mapping), Unsupported));
+test('parser: standalone property lists create a blank node per solution', async () => {
+  const rows = await rowsOf(translate(`${P}CONSTRUCT { [ ex:p ?n ] . } { ?x ex:name ?n }`, mapping));
+  assert.equal(rows.length, 3);
+  assert.equal(new Set(rows.map(r => r.s)).size, 3);
+  assert.ok(rows.every(r => r.s__t === 'B' && r.p === 'http://e/p'));
+});
+test('parser: ASK matches a property list by the lexical form of its object', async () => {
+  assert.equal((await run('ASK WHERE { [ ex:age 5 ] . }')).boolean, true);
+  assert.equal((await run('ASK WHERE { [ ex:age +5 ] . }')).boolean, false);
+});
 test('names: variables named like lambda parameters', async () => {
   const names = Array.from({ length: 40 }, (_, i) => `h${i}`);
   assert.equal(await count(`SELECT * { ?h1 ex:age ?h2 ${names.slice(3).map(n => `BIND(1 AS ?${n})`).join(' ')} FILTER(((?h2 + 1) + 1) + 1 > 0) BIND(((?h2 + 1) * 2) + 1 AS ?z) }`), 3);
@@ -148,6 +157,68 @@ test('terms: constants match columns by their RDF form', async () => {
 test('terms: a query cannot make a string into an IRI by its datatype', async () => {
   const { results } = await run('SELECT (STRDT("x", IRI("I")) AS ?a) (STRLANG("x", "") AS ?b) (IRI("a> <b") AS ?c) { }');
   assert.deepEqual(results.bindings, [{}]);
+});
+
+test('parser: calls have independent prefixes, bases, blank nodes and errors', () => {
+  const q = 'SELECT * { [ p:name ?n ] . <p/a> p:age ?a }';
+  const options = { prefixes: { p: 'http://e/' }, baseIRI: 'http://e/' };
+  const expected = translate(q, mapping, options).sql;
+  const declared = 'BASE <http://e/> PREFIX p: <http://e/> ' + q;
+  assert.equal(translate(declared, mapping, { prefixes: { p: 'http://other/' }, baseIRI: 'http://other/' }).sql, expected);
+  const syntaxError = e => e.constructor === Error;
+  for (const invalid of [q, 'SELECT * { [] p:name ?n }', 'SELECT * { <p/a> ?p ?o }', 'SELECT * { ?x ?y }'])
+    assert.throws(() => translate(invalid, mapping), syntaxError);
+  assert.equal(translate(q, mapping, options).sql, expected);
+});
+test('parser: collections and a expand into triples', () => {
+  const short = 'SELECT * { ("a" 2) a ?type }';
+  const expanded = 'SELECT * { _:x rdf:type ?type; rdf:first "a"; rdf:rest _:y . _:y rdf:first 2; rdf:rest rdf:nil }';
+  assert.equal(translate(short, mapping).sql, translate(expanded, mapping).sql);
+});
+test('parser: depth counts real tokens only', () => {
+  const group = n => `SELECT *${'{'.repeat(n)} ?s ?p ?o ${'}'.repeat(n)}`;
+  assert.deepEqual(translate(group(100), mapping).vars, ['s', 'p', 'o']);
+  const filter = n => `SELECT *{FILTER${'('.repeat(n)}true${')'.repeat(n)}}`;
+  assert.equal(translate(filter(40), mapping).sql, translate(filter(1), mapping).sql);
+  // A nesting that exhausts the stack is refused and leaves the shared parser usable.
+  const mixed = `SELECT * { ?s ?p ${'[?p('.repeat(99)}?x${')]'.repeat(99)} FILTER${'('.repeat(150)}true${')'.repeat(150)} }`;
+  try { translate(mixed, mapping); } catch (e) { assert.ok(e instanceof Unsupported); }
+  assert.equal(translate(filter(40), mapping).sql, translate(filter(1), mapping).sql);
+  assert.throws(() => translate(filter(200), mapping), Unsupported);
+  assert.throws(() => translate(group(201), mapping), Unsupported);
+  for (const [open, close] of [['(', ')'], ['[ ex:next ', ']']])
+    assert.throws(() => translate(`${P}SELECT * { ?s ex:next ${open.repeat(10_000)}?x${close.repeat(10_000)} }`, mapping), Unsupported);
+  for (const term of ['[]', '( )', '[ ]', '()']) {
+    const query = n => 'SELECT *' + '{'.repeat(n) + '?s ?p ' + term + '}'.repeat(n);
+    assert.deepEqual(translate(query(100), mapping).vars, ['s', 'p']);
+    assert.throws(() => translate(query(200), mapping), Unsupported);
+  }
+  const properties = '[<urn:next>'.repeat(80) + '?x' + ']'.repeat(80);
+  assert.deepEqual(translate('SELECT *{?s ?p' + properties + '}', []).vars, ['s', 'p', 'x']);
+  const brackets = '('.repeat(201);
+  translate(`SELECT * { # ${brackets}\n ?s <http://e/${brackets}> "${brackets}" }`, mapping);
+});
+test('parser: literal escapes are decoded once', () => {
+  const q = String.raw`SELECT * { VALUES ?s { "\\u0041" "\u005Cn" "\u0022" "\u000A" } }`;
+  const plain = String.raw`SELECT * { VALUES ?s { "\\u0041" "\\n" '\"' "\n" } }`;
+  assert.equal(translate(q, mapping).sql, translate(plain, mapping).sql);
+});
+test('parser: lone surrogates are syntax errors', () => {
+  for (const q of [String.raw`{ VALUES ?x { <urn:\uD800> } }`, String.raw`{ VALUES ?x { "\uDCA1" } }`, '{ VALUES ?x { <urn:\uD800> } }'])
+    assert.throws(() => translate('SELECT * ' + q, mapping), e => e.constructor === Error);
+  assert.throws(() => translate(String.raw`SELECT (GROUP_CONCAT(?s; separator="\uD800") AS ?g) { ?s ?p ?o }`, mapping), e => e.constructor === Error);
+  assert.throws(() => translate(String.raw`PREFIX p: <urn:\uD800> SELECT * { VALUES ?x { p:a } }`, mapping), e => e.constructor === Error);
+});
+test('parser: invalid rows and variable reuse are syntax errors', () => {
+  for (const q of ['SELECT * { VALUES (?x ?x) { (1) } }', 'SELECT * { VALUES (?a ?b) { (1) } }', 'SELECT * { VALUES (?a) { (1 2) } }',
+    'SELECT ?x ?x {}', 'SELECT * { ?s ?p ?o BIND(1 AS ?o) }'])
+    assert.throws(() => translate(q, mapping), e => e.constructor === Error);
+});
+
+test('parser: resolve update IRIs before reporting unsupported operations', () => {
+  for (const q of ['INSERT DATA { ex:s ex:p 1 }', 'INSERT DATA { <s> <p> 1 }'])
+    assert.throws(() => translate(q, mapping), e => e.constructor === Error);
+  assert.throws(() => translate('PREFIX ex: <urn:x:> INSERT DATA { ex:s ex:p 1 }; DELETE WHERE { ex:s ex:p ?o }', mapping), Unsupported);
 });
 
 let failed = 0;

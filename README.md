@@ -2,7 +2,7 @@
 
 Translate SPARQL queries into SQL over tables described by an [R2RML](https://www.w3.org/TR/r2rml/) mapping. The RDF is never materialized: the query runs on the tables as they are.
 
-- Pure JavaScript (ES modules, with TypeScript types). Runs in Node.js 22 or later, browsers and Cloudflare Workers.
+- Pure JavaScript (ES modules, with TypeScript types). Runs in Node.js 22.12 or later, browsers and Cloudflare Workers.
 - The SQL targets [DuckDB](https://duckdb.org/), so it works on Parquet files, local or over HTTP, including DuckDB-WASM in the browser.
 - Checked against the W3C test suites for R2RML, SPARQL 1.0 and SPARQL 1.1, and against [Oxigraph](https://github.com/oxigraph/oxigraph) on random queries.
 
@@ -191,16 +191,16 @@ The tests download the W3C suites (`pnpm fetch-tests`) and compare answers as mu
 | --- | --- | --- |
 | R2RML test cases | 62 / 63 | TC0018a: `CHAR(n)` padding (DuckDB has no fixed-length strings) |
 | SPARQL 1.1 query tests | 237 / 242 | `SHA384` and `SHA512` (4, not in DuckDB), `BNODE(str)` (1) |
-| SPARQL 1.0 query tests | 283 / 285 | Term 8 (`+5` is read as `5` by the parser), construct-reification-1 (parser error on `[ ... ] .` in a template) |
-| Random queries against Oxigraph | 9,000 / 9,000 | see below |
+| SPARQL 1.0 query tests | 285 / 285 | None |
+| Random queries against Oxigraph | 13,200 / 13,200 | None |
 
 With `dialect: 'squirreling'` (the R2RML test cases are written for a SQL database and are not run):
 
 | Suite | Result | Not passing |
 | --- | --- | --- |
 | SPARQL 1.1 query tests | 241 / 242 | `BNODE(str)` |
-| SPARQL 1.0 query tests | 283 / 285 | the same two |
-| Random queries against Oxigraph | 3,591 / 3,600 | the rest are `Unsupported` (EXISTS) |
+| SPARQL 1.0 query tests | 285 / 285 | None |
+| Random queries against Oxigraph | 13,176 / 13,200 | 24 queries reference an outer variable deep inside `EXISTS` |
 
 ```bash
 pnpm install
@@ -208,7 +208,11 @@ pnpm test                         # README examples, hand-written queries, secur
 pnpm fetch-tests                  # downloads the W3C suites; `pnpm fetch-tests sparql` for SPARQL only
 pnpm test:sparql                  # SPARQL 1.1 and 1.0, on both dialects
 pnpm test:r2rml
-node test/differential.js 300 12  # more random queries: rounds, seed
+# The tables include the 60 rounds with seed 11 in pnpm test and these two runs per dialect.
+for seed in 12 37; do
+  node test/differential.js 300 "$seed"
+  node test/differential.js 300 "$seed" squirreling
+done
 ```
 
 The random test builds small tables with nulls, Unicode, numbers of every kind, dates and IRIs that need escaping, an R2RML mapping over them and the same RDF built directly in JavaScript, and checks that both engines give the same answers. It leaves out a few cases where Oxigraph and the specification differ:
@@ -224,7 +228,7 @@ The random test builds small tables with nulls, Unicode, numbers of every kind, 
 - Queries can come from anyone. Text from a query only ever ends up in quoted SQL strings and identifiers, and only a fixed set of SQL functions is used. `pnpm test:security` puts hostile text in every place a query can hold text and checks that DuckDB's syntax tree does not change.
 - Mappings cannot. `rr:sqlQuery` and `rr:tableName` are SQL and run as written, so treat a mapping as code.
 - A query can still be expensive to run (a cross join, a long path). Run it with a time limit and a `memory_limit`, on a connection that can only read what the mapping needs.
-- The SQL grows linearly with the query. Queries with brackets nested deeper than 200 or more SQL than `maxSqlLength` are refused with `Unsupported`. Limit the length of the query text yourself.
+- The SQL grows linearly with the query. Queries with brackets nested deeper than 200 or more SQL than `maxSqlLength` are refused with `Unsupported`. A query that runs out of stack before that is refused the same way. With the default stack of Node.js, an expression can nest about 60 parentheses or function calls. Limit the length of the query text yourself.
 
 ## How the SQL is made
 
