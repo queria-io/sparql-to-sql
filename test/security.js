@@ -150,6 +150,45 @@ test('terms: a query cannot make a string into an IRI by its datatype', async ()
   assert.deepEqual(results.bindings, [{}]);
 });
 
+test('parser: calls have independent prefixes, bases, blank nodes and errors', () => {
+  const q = 'SELECT * { [ p:name ?n ] . <p/a> p:age ?a }';
+  const options = { prefixes: { p: 'http://e/' }, baseIRI: 'http://e/' };
+  const expected = translate(q, mapping, options).sql;
+  const declared = 'BASE <http://e/> PREFIX p: <http://e/> ' + q;
+  assert.equal(translate(declared, mapping, { prefixes: { p: 'http://other/' }, baseIRI: 'http://other/' }).sql, expected);
+  const syntaxError = e => e.constructor === Error;
+  for (const invalid of [q, 'SELECT * { [] p:name ?n }', 'SELECT * { <p/a> ?p ?o }', 'SELECT * { ?x ?y }'])
+    assert.throws(() => translate(invalid, mapping), syntaxError);
+  assert.equal(translate(q, mapping, options).sql, expected);
+});
+test('parser: collections and a expand into triples', () => {
+  const short = 'SELECT * { ("a" 2) a ?type }';
+  const expanded = 'SELECT * { _:x rdf:type ?type; rdf:first "a"; rdf:rest _:y . _:y rdf:first 2; rdf:rest rdf:nil }';
+  assert.equal(translate(short, mapping).sql, translate(expanded, mapping).sql);
+});
+test('parser: depth counts real tokens only', () => {
+  const group = n => `SELECT *${'{'.repeat(n)} ?s ?p ?o ${'}'.repeat(n)}`;
+  translate(group(200), mapping);
+  const filter = n => `SELECT *{FILTER${'('.repeat(n)}true${')'.repeat(n)}}`;
+  assert.equal(translate(filter(199), mapping).sql, translate(filter(1), mapping).sql);
+  assert.throws(() => translate(filter(200), mapping), Unsupported);
+  assert.throws(() => translate(group(201), mapping), Unsupported);
+  for (const [open, close] of [['(', ')'], ['[ ex:next ', ']']])
+    assert.throws(() => translate(`${P}SELECT * { ?s ex:next ${open.repeat(10_000)}?x${close.repeat(10_000)} }`, mapping), Unsupported);
+  const brackets = '('.repeat(201);
+  translate(`SELECT * { # ${brackets}\n ?s <http://e/${brackets}> "${brackets}" }`, mapping);
+});
+test('parser: literal escapes are decoded once', () => {
+  const q = String.raw`SELECT * { VALUES ?s { "\\u0041" "\u005Cn" "\u0022" "\u000A" } }`;
+  const plain = String.raw`SELECT * { VALUES ?s { "\\u0041" "\\n" '\"' "\n" } }`;
+  assert.equal(translate(q, mapping).sql, translate(plain, mapping).sql);
+});
+test('parser: invalid rows and variable reuse are syntax errors', () => {
+  for (const q of ['SELECT * { VALUES (?a ?b) { (1) } }', 'SELECT * { VALUES (?a) { (1 2) } }',
+    'SELECT ?x ?x {}', 'SELECT * { ?s ?p ?o BIND(1 AS ?o) }'])
+    assert.throws(() => translate(q, mapping), e => e.constructor === Error);
+});
+
 let failed = 0;
 for (const [name, f] of tests) {
   const t = performance.now(); try { await f(); console.log(`pass  ${name} ${Math.round(performance.now() - t)}ms`); } catch (e) { failed++; console.log(`fail  ${name}: ${String(e.message).slice(0, 300)}`); }

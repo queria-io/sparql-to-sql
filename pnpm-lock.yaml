@@ -11,12 +11,15 @@ importers:
       '@noble/hashes':
         specifier: ^2.5.1
         version: 2.5.1
+      '@traqula/parser-sparql-1-1':
+        specifier: 1.8.0
+        version: 1.8.0
+      '@traqula/rules-sparql-1-1':
+        specifier: 1.8.0
+        version: 1.8.0
       n3:
         specifier: ^2.13.12
         version: 2.13.12
-      sparqljs:
-        specifier: ^3.7.4
-        version: 3.7.4
     devDependencies:
       '@duckdb/node-api':
         specifier: ^2.0.1-r.2
@@ -92,15 +95,44 @@ packages:
     resolution: {integrity: sha512-mhnBGOEFngMqupzVZ3fN0kiDrb5SMM9mXnG3FE4FlUSR+wRlaUr1P5GGvTc7aaiZfW5ZtDwPMILuy7IyNpIE4g==}
     engines: {node: '>= 20.19.0'}
 
-  '@rdfjs/types@1.1.2':
-    resolution: {integrity: sha512-wqpOJK1QCbmsGNtyzYnojPU8gRDPid2JO0Q0kMtb4j65xhCK880cnKAfEOwC+dX85VJcCByQx5zOwyyfCjDJsg==}
-
   '@rdfjs/types@2.0.1':
     resolution: {integrity: sha512-uyAzpugX7KekAXAHq26m3JlUIZJOC0uSBhpnefGV5i15bevDyyejoB7I+9MKeUrzXD8OOUI3+4FeV1wwQr5ihA==}
 
   '@rubensworks/saxes@6.0.1':
     resolution: {integrity: sha512-UW4OTIsOtJ5KSXo2Tchi4lhZqu+tlHrOAs4nNti7CrtB53kAZl3/hyrTi6HkMihxdbDM6m2Zc3swc/ZewEe1xw==}
     engines: {node: '>=v12.22.12'}
+
+  '@traqula/ast-sparql-1-1@1.8.0':
+    resolution: {integrity: sha512-4dbIYlAZIsk+5MPagHtzMrAKlh2gr8gDFe6fUX94s7ed3aqoW0urCwZgdg1dUc7ZQn52dECHi6wILrfUd472Jw==}
+    engines: {node: ^20.19.0 || >=22.12.0}
+
+  '@traqula/ast-types-sparql@1.8.0':
+    resolution: {integrity: sha512-U25gTy53VIL3SWO1eoFZO07XokCJAaZW/UlIrJvo4i+n9KxqRmm82DI7Cj2NAa4CZXOhGzbH5R8DCAh9V9eGCQ==}
+    engines: {node: ^20.19.0 || >=22.12.0}
+
+  '@traqula/chevrotain@1.1.0':
+    resolution: {integrity: sha512-VpcoQKb2ZnsOQPlPO2mE9hfR0Aidp7drwTCtaXfpdRHGkXeQ5Nv4rnxmxwUoEDRzu6b/3z4n8oTd+sYhe4fAaA==}
+    engines: {node: ^20.19.0 || >=22.12.0}
+
+  '@traqula/core-ast@1.8.0':
+    resolution: {integrity: sha512-yURJ3nfEd2e7hZP18YzoPxmcRfB98yseuub4ocGdHq7BuDyASUfNrU9Fv8fWE4SoAkdzAuc/B+8ZHgl65cryaQ==}
+    engines: {node: ^20.19.0 || >=22.12.0}
+
+  '@traqula/core@1.8.0':
+    resolution: {integrity: sha512-8SSLBuvF2MpcDVzZ6Mc6xEJs6ZG3chS0kTl7ghUHlwjqEtHeyAomyDviC2ZNTjzmK/dncHVtLE96W/y+8N2xsQ==}
+    engines: {node: ^20.19.0 || >=22.12.0}
+
+  '@traqula/generator-rules-sparql-1-1@1.8.0':
+    resolution: {integrity: sha512-7FMI5/Vk4D5r4oZ2WM/UjUiWifzXBQl1R3oeprBmCBUacQ1D14cf3V0fx9VlHRWTQXRIcm0H16XDHyZxtcR8ww==}
+    engines: {node: ^20.19.0 || >=22.12.0}
+
+  '@traqula/parser-sparql-1-1@1.8.0':
+    resolution: {integrity: sha512-8N2cS2Nong2reEbSHcZSg31ZBxFVUSJpO4ZYQy4rVQecnx3wLrN51nQMuKnVwJNzQ8zGPnGZCAWvKu+iGP1efA==}
+    engines: {node: ^20.19.0 || >=22.12.0}
+
+  '@traqula/rules-sparql-1-1@1.8.0':
+    resolution: {integrity: sha512-zks2RJNMcvVFCgFupoDeyjkOOVRIS47Eo6YA7am41IJ3KBU0pBjIJ9uoM70y1KvwGKrnqBBt7IP8nhFWEeScjw==}
+    engines: {node: ^20.19.0 || >=22.12.0}
 
   '@types/node@22.20.8':
     resolution: {integrity: sha512-HIbu2jGjtyPQptTmB/D/rtGXwdz5ZRxQ9AkMJCT/t7jNNg/+91X+pOBGV9/PC1Qt78QXrnptUfkssoDQyWgsAA==}
@@ -274,9 +306,6 @@ packages:
     resolution: {integrity: sha512-B5ynHt4sasbUafzrvYI2GFARgeFcD8Sx9yXPbg7gEyT2EH76rlCv84kyO6tnxzVbxUN/uJDbK1S/MXh+DsnuTA==}
     engines: {node: '>=18'}
 
-  rdf-data-factory@1.1.3:
-    resolution: {integrity: sha512-ny6CI7m2bq4lfQQmDYvcb2l1F9KtGwz9chipX4oWu2aAtVoXjb7k3d8J1EsgAsEbMXnBipB/iuRen5H2fwRWWQ==}
-
   rdf-data-factory@2.1.0:
     resolution: {integrity: sha512-q81ZuJvrNLHD4x6qPnNKRKYn1VqYkxZ9zFI8I4JwIfAxlfduNNstmO8i0dRIZemORQDbuVEDoKCo4aOwINmUqQ==}
 
@@ -295,12 +324,6 @@ packages:
 
   setimmediate@1.0.5:
     resolution: {integrity: sha512-MATJdZp8sLqDl/68LfQmbP8zKPLQNV6BIZoIgrscFDQ+RsvK/BxeDQOgyxKKoh0y/8h3BqVFnCqQ/gd+reiIXA==}
-
-  sparqljs@3.7.4:
-    resolution: {integrity: sha512-hb4C84gf7KM7vz+iG595mPwvqxOvBJCm9L3dCxtV2zZDht6ZMmMG0tHeeqFeqwb9875yU9U4lhYe4LYRvWj0BQ==}
-    engines: {node: ^12.22.0 || ^14.17.0 || >=16.0.0}
-    deprecated: Package no longer supported. Contact Support at https://www.npmjs.com/support for more info.
-    hasBin: true
 
   squirreling@0.17.17:
     resolution: {integrity: sha512-7wQ14JBZ98mBI4Bnqll2fKT16Gp6Vb+aqJsYnTt6p9pKPx52lzzTYYKrFbG3rgVGZdCysU8Ds2u9+6AJsMhrQA==}
@@ -367,10 +390,6 @@ snapshots:
 
   '@noble/hashes@2.5.1': {}
 
-  '@rdfjs/types@1.1.2':
-    dependencies:
-      '@types/node': 22.20.8
-
   '@rdfjs/types@2.0.1':
     dependencies:
       '@types/node': 22.20.8
@@ -378,6 +397,41 @@ snapshots:
   '@rubensworks/saxes@6.0.1':
     dependencies:
       xmlchars: 2.2.0
+
+  '@traqula/ast-sparql-1-1@1.8.0':
+    dependencies:
+      '@traqula/ast-types-sparql': 1.8.0
+      '@traqula/core-ast': 1.8.0
+
+  '@traqula/ast-types-sparql@1.8.0':
+    dependencies:
+      '@traqula/core-ast': 1.8.0
+
+  '@traqula/chevrotain@1.1.0': {}
+
+  '@traqula/core-ast@1.8.0': {}
+
+  '@traqula/core@1.8.0':
+    dependencies:
+      '@traqula/chevrotain': 1.1.0
+      '@traqula/core-ast': 1.8.0
+
+  '@traqula/generator-rules-sparql-1-1@1.8.0':
+    dependencies:
+      '@traqula/ast-sparql-1-1': 1.8.0
+      '@traqula/core-ast': 1.8.0
+
+  '@traqula/parser-sparql-1-1@1.8.0':
+    dependencies:
+      '@traqula/core': 1.8.0
+      '@traqula/rules-sparql-1-1': 1.8.0
+
+  '@traqula/rules-sparql-1-1@1.8.0':
+    dependencies:
+      '@traqula/ast-sparql-1-1': 1.8.0
+      '@traqula/chevrotain': 1.1.0
+      '@traqula/core': 1.8.0
+      '@traqula/generator-rules-sparql-1-1': 1.8.0
 
   '@types/node@22.20.8':
     dependencies:
@@ -482,10 +536,6 @@ snapshots:
     dependencies:
       setimmediate: 1.0.5
 
-  rdf-data-factory@1.1.3:
-    dependencies:
-      '@rdfjs/types': 1.1.2
-
   rdf-data-factory@2.1.0:
     dependencies:
       '@rdfjs/types': 2.0.1
@@ -513,10 +563,6 @@ snapshots:
   safe-buffer@5.2.1: {}
 
   setimmediate@1.0.5: {}
-
-  sparqljs@3.7.4:
-    dependencies:
-      rdf-data-factory: 1.1.3
 
   squirreling@0.17.17: {}
 

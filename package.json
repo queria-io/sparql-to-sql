@@ -38,8 +38,9 @@
   },
   "dependencies": {
     "@noble/hashes": "^2.5.1",
-    "n3": "^2.13.12",
-    "sparqljs": "^3.7.4"
+    "@traqula/parser-sparql-1-1": "1.8.0",
+    "@traqula/rules-sparql-1-1": "1.8.0",
+    "n3": "^2.13.12"
   },
   "peerDependencies": {
     "squirreling": "^0.17.17"
