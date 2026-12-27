@@ -205,3 +205,4 @@ const quads = quadsOf(rows);
 console.log(`queries ${total}, compared ${compared}, unsupported ${unsupported}, rejected by Oxigraph ${skipped}, failures ${failures.length}`);
 for (const f of failures.slice(0, 5)) console.log(JSON.stringify(f, null, 1));
 await writeFile(path.resolve(import.meta.dirname, dialect === 'duckdb' ? 'differential-results.json' : 'differential-results-squirreling.json'), JSON.stringify({ total, compared, unsupported, skipped, failures }, null, 1));
+process.exitCode = failures.length ? 1 : 0;

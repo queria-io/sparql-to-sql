@@ -1,6 +1,7 @@
 // Download the W3C test suites into test/w3c/ (not committed):
 // - R2RML: https://www.w3.org/2001/sw/rdb2rdf/test-cases/
-// - SPARQL 1.1 query evaluation: https://github.com/w3c/rdf-tests (sparql/sparql11)
+// - SPARQL 1.0 and 1.1 query evaluation: https://github.com/w3c/rdf-tests
+// node scripts/fetch-w3c-tests.js [r2rml|sparql]
 import { mkdir, writeFile } from 'node:fs/promises';
 import { execFileSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
@@ -31,8 +32,9 @@ const r2rml = async () => {
 const sparql = () => {
   const dir = path.join(root, 'rdf-tests');
   if (!existsSync(dir)) execFileSync('git', ['clone', '--depth', '1', 'https://github.com/w3c/rdf-tests.git', dir], { stdio: 'inherit' });
-  console.log('sparql: test/w3c/rdf-tests/sparql/sparql11');
+  console.log('sparql: test/w3c/rdf-tests/sparql');
 };
 
-await r2rml();
-sparql();
+const only = process.argv[2];
+if (only !== 'r2rml') sparql();
+if (only !== 'sparql') await r2rml();

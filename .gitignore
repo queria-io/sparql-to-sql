@@ -1,3 +1,5 @@
 node_modules
 test/w3c
 test/*-results*.json
+test/.readme-*
+*.tgz

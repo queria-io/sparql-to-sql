@@ -1,0 +1,42 @@
+name: Release
+
+# Every push to main is checked, and released when its commits call for a
+# release (queria-io/workflows/npm-release): semantic-release tags it
+# v<version>, makes a GitHub release, and stages that version on npm. A staged
+# version goes live only after a maintainer approves it on npmjs.com (or with
+# `npm stage approve`) with 2FA. npm authorizes this workflow by trusted
+# publishing (OIDC), so no token is stored here.
+#
+# The first version is published by hand and tagged. Until there is a tag,
+# nothing is released: semantic-release would start at 1.0.0.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # tags and GitHub releases
+      issues: write
+      pull-requests: write
+      id-token: write # npm trusted publishing
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - id: last
+        run: echo "tag=$(git tag --list 'v*' | tail -1)" >> "$GITHUB_OUTPUT"
+      - if: steps.last.outputs.tag
+        uses: queria-io/workflows/npm-release@main
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
