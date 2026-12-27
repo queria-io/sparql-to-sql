@@ -1,35 +1,115 @@
 {
-  "name": "@queria-io/sparql-to-sql",
-  "version": "0.0.0",
+  "name": "sparql-to-sql",
+  "version": "0.0.0-semantic-release",
   "description": "Translate SPARQL queries to SQL over R2RML mappings, for DuckDB and Squirreling. Pure JavaScript, runs in Workers, browsers and Node",
   "license": "MIT",
   "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/udus122/sparql-to-sql.git"
+  },
   "exports": {
-    ".": "./src/index.js",
-    "./squirreling": "./src/squirreling.js"
+    ".": {
+      "types": "./src/index.d.ts",
+      "default": "./src/index.js"
+    },
+    "./squirreling": {
+      "types": "./src/squirreling.d.ts",
+      "default": "./src/squirreling.js"
+    },
+    "./package.json": "./package.json"
   },
   "files": [
     "src"
   ],
+  "engines": {
+    "node": ">=22"
+  },
   "scripts": {
-    "fetch-tests": "node scripts/fetch-w3c-tests.js",
-    "test:r2rml": "node test/r2rml.js",
-    "test:sparql": "node test/sparql.js",
-    "test:random": "node test/differential.js",
-    "test:security": "node test/security.js",
+    "typecheck": "tsc -p .",
+    "test": "pnpm test:readme && pnpm test:cases && pnpm test:security && pnpm test:random",
+    "test:readme": "node test/readme.js",
     "test:cases": "node test/cases.js",
-    "test:squirreling": "node test/sparql.js sparql11 squirreling && node test/sparql.js sparql10 squirreling && node test/differential.js 60 11 squirreling && node test/security.js squirreling"
+    "test:security": "node test/security.js && node test/security.js squirreling",
+    "test:random": "node test/differential.js 60 11 && node test/differential.js 60 11 squirreling",
+    "fetch-tests": "node scripts/fetch-w3c-tests.js",
+    "test:sparql": "node test/sparql.js sparql11 && node test/sparql.js sparql10 && node test/sparql.js sparql11 squirreling && node test/sparql.js sparql10 squirreling",
+    "test:r2rml": "node test/r2rml.js"
   },
   "dependencies": {
     "@noble/hashes": "^2.5.1",
     "n3": "^2.13.12",
     "sparqljs": "^3.7.4"
   },
+  "peerDependencies": {
+    "squirreling": "^0.17.17"
+  },
+  "peerDependenciesMeta": {
+    "squirreling": {
+      "optional": true
+    }
+  },
   "devDependencies": {
     "@duckdb/node-api": "^2.0.1-r.2",
+    "@types/node": "^22.19.0",
     "oxigraph": "^0.5.14",
     "rdf-canonize": "^4.0.1",
     "rdfxml-streaming-parser": "^3.3.1",
-    "squirreling": "^0.17.17"
-  }
+    "squirreling": "^0.17.17",
+    "typescript": "^7.0.2"
+  },
+  "keywords": [
+    "sparql",
+    "sql",
+    "r2rml",
+    "rdf",
+    "linked-data",
+    "knowledge-graph",
+    "duckdb",
+    "parquet",
+    "cloudflare-workers"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "release": {
+    "branches": [
+      "main"
+    ],
+    "plugins": [
+      [
+        "@semantic-release/commit-analyzer",
+        {
+          "preset": "conventionalcommits",
+          "releaseRules": [
+            {
+              "breaking": true,
+              "release": "minor"
+            }
+          ]
+        }
+      ],
+      [
+        "@semantic-release/release-notes-generator",
+        {
+          "preset": "conventionalcommits"
+        }
+      ],
+      [
+        "@semantic-release/npm",
+        {
+          "npmPublish": false
+        }
+      ],
+      [
+        "@semantic-release/github",
+        {
+          "successComment": false,
+          "failComment": false,
+          "releasedLabels": false
+        }
+      ]
+    ]
+  },
+  "packageManager": "pnpm@10.28.0"
 }

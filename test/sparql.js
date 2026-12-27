@@ -177,6 +177,14 @@ for (const dir of manifests) {
     console.log(status.padEnd(11), name, status === 'pass' ? '' : detail);
   }
 }
+// what is known not to pass (see README.md)
+const KNOWN = {
+  sparql10: ['basic/Basic - Term 8', 'construct/dawg-construct-reification-1'],
+  sparql11: ['functions/BNODE(str)', ...(dialect === 'duckdb' ? ['SHA384', 'SHA512'].flatMap(f => [`functions/${f}()`, `functions/${f}() on Unicode data`]) : [])],
+}[suite];
 const count = s => results.filter(r => r.status === s).length;
 console.log(`\npass ${count('pass')} / ${results.length}, fail ${count('fail')}, error ${count('error')}, unsupported ${count('unsupported')}`);
 if (!only) await writeFile(path.resolve(import.meta.dirname, dialect === 'duckdb' ? 'sparql-results.json' : 'sparql-results-squirreling.json'), JSON.stringify(results, null, 1));
+const unexpected = results.filter(r => r.status !== 'pass' && !KNOWN.includes(r.name));
+if (unexpected.length) console.log(`not known to fail: ${unexpected.map(r => r.name).join(', ')}`);
+process.exitCode = unexpected.length || !results.length ? 1 : 0;
