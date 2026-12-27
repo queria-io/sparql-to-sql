@@ -206,6 +206,7 @@ test('parser: literal escapes are decoded once', () => {
 test('parser: lone surrogates are syntax errors', () => {
   for (const q of [String.raw`{ VALUES ?x { <urn:\uD800> } }`, String.raw`{ VALUES ?x { "\uDCA1" } }`, '{ VALUES ?x { <urn:\uD800> } }'])
     assert.throws(() => translate('SELECT * ' + q, mapping), e => e.constructor === Error);
+  assert.throws(() => translate(String.raw`SELECT (GROUP_CONCAT(?s; separator="\uD800") AS ?g) { ?s ?p ?o }`, mapping), e => e.constructor === Error);
   assert.throws(() => translate(String.raw`PREFIX p: <urn:\uD800> SELECT * { VALUES ?x { p:a } }`, mapping), e => e.constructor === Error);
 });
 test('parser: invalid rows and variable reuse are syntax errors', () => {

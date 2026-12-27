@@ -132,6 +132,8 @@ function resolve(iri, base) {
 
 export function parse(source, prefixes, base) {
   source = escapes(source);
+  // A lone surrogate cannot be encoded as UTF-8, so it would change on the way to the database.
+  if (!source.isWellFormed()) throw new Error('Invalid Unicode surrogate pair');
   checkDepth(source);
   const context = () => completeParseContext({ skipValidation: true, astFactory: new AstFactory() });
   let ast;
@@ -177,7 +179,6 @@ export function parse(source, prefixes, base) {
     if (t.type === 'path') return { type: 'path', pathType: t.subType, items: t.items.map(term) };
     if (t.type === 'tripleCollection') return term(t.identifier);
     const { value, prefix, langOrIri } = t;
-    if (value?.isWellFormed() === false) throw new Error('Invalid Unicode surrogate pair');
     switch (t.subType) {
       case 'variable': return { termType: 'Variable', value };
       case 'blankNode': return { termType: 'BlankNode', value: t.label.replace(/^e_e_/, 'e_') };
