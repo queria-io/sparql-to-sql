@@ -228,7 +228,7 @@ The random test builds small tables with nulls, Unicode, numbers of every kind, 
 - Queries can come from anyone. Text from a query only ever ends up in quoted SQL strings and identifiers, and only a fixed set of SQL functions is used. `pnpm test:security` puts hostile text in every place a query can hold text and checks that DuckDB's syntax tree does not change.
 - Mappings cannot. `rr:sqlQuery` and `rr:tableName` are SQL and run as written, so treat a mapping as code.
 - A query can still be expensive to run (a cross join, a long path). Run it with a time limit and a `memory_limit`, on a connection that can only read what the mapping needs.
-- The SQL grows linearly with the query. Queries with brackets nested deeper than 200 or more SQL than `maxSqlLength` are refused with `Unsupported`. Limit the length of the query text yourself.
+- The SQL grows linearly with the query. Queries with brackets nested deeper than 200 or more SQL than `maxSqlLength` are refused with `Unsupported`. A query that runs out of stack before that is refused the same way. With the default stack of Node.js, an expression can nest about 60 parentheses or function calls. Limit the length of the query text yourself.
 
 ## How the SQL is made
 

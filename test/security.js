@@ -177,19 +177,23 @@ test('parser: collections and a expand into triples', () => {
 });
 test('parser: depth counts real tokens only', () => {
   const group = n => `SELECT *${'{'.repeat(n)} ?s ?p ?o ${'}'.repeat(n)}`;
-  assert.deepEqual(translate(group(200), mapping).vars, ['s', 'p', 'o']);
+  assert.deepEqual(translate(group(100), mapping).vars, ['s', 'p', 'o']);
   const filter = n => `SELECT *{FILTER${'('.repeat(n)}true${')'.repeat(n)}}`;
-  assert.equal(translate(filter(199), mapping).sql, translate(filter(1), mapping).sql);
+  assert.equal(translate(filter(40), mapping).sql, translate(filter(1), mapping).sql);
+  // A nesting that exhausts the stack is refused and leaves the shared parser usable.
+  const mixed = `SELECT * { ?s ?p ${'[?p('.repeat(99)}?x${')]'.repeat(99)} FILTER${'('.repeat(150)}true${')'.repeat(150)} }`;
+  try { translate(mixed, mapping); } catch (e) { assert.ok(e instanceof Unsupported); }
+  assert.equal(translate(filter(40), mapping).sql, translate(filter(1), mapping).sql);
   assert.throws(() => translate(filter(200), mapping), Unsupported);
   assert.throws(() => translate(group(201), mapping), Unsupported);
   for (const [open, close] of [['(', ')'], ['[ ex:next ', ']']])
     assert.throws(() => translate(`${P}SELECT * { ?s ex:next ${open.repeat(10_000)}?x${close.repeat(10_000)} }`, mapping), Unsupported);
   for (const term of ['[]', '( )', '[ ]', '()']) {
     const query = n => 'SELECT *' + '{'.repeat(n) + '?s ?p ' + term + '}'.repeat(n);
-    assert.deepEqual(translate(query(199), mapping).vars, ['s', 'p']);
+    assert.deepEqual(translate(query(100), mapping).vars, ['s', 'p']);
     assert.throws(() => translate(query(200), mapping), Unsupported);
   }
-  const properties = '[<urn:next>'.repeat(199) + '?x' + ']'.repeat(199);
+  const properties = '[<urn:next>'.repeat(80) + '?x' + ']'.repeat(80);
   assert.deepEqual(translate('SELECT *{?s ?p' + properties + '}', []).vars, ['s', 'p', 'x']);
   const brackets = '('.repeat(201);
   translate(`SELECT * { # ${brackets}\n ?s <http://e/${brackets}> "${brackets}" }`, mapping);

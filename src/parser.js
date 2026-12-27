@@ -130,114 +130,21 @@ function resolve(iri, base) {
   return base.slice(0, Math.max(base.lastIndexOf('/'), base.lastIndexOf(':')) + 1) + iri;
 }
 
-// When the stack runs out below 200 levels, parse inner expressions and
-// graph patterns separately. The placeholders cannot occur in the input.
-function nestedQuery(source, context, parts) {
-  let prefix = '__nested';
-  while (source.includes(prefix)) prefix += prefix;
-  const save = part => {
-    const name = prefix + parts.size;
-    parts.set(name, part);
-    return '?' + name;
-  };
-  // Measure the remaining height from the leaves. A shallow sibling (such
-  // as a VALUES row or COUNT(*)) never needs splitting at any outer depth.
-  const stack = [{}];
-  const calls = lex.builtIn.allBuiltInCalls.tokenVocabulary;
-  const aggregates = ['count', 'sum', 'min', 'max', 'avg', 'sample', 'groupConcat'].map(k => lex.builtIn[k]);
-  let start = 0, text = '', previous, beforePrevious;
-  for (const { image, startOffset, tokenType } of tokens(source)) {
-    const parent = stack.at(-1);
-    if (image === '(' || image === '{' || image === '[') {
-      text += source.slice(start, startOffset + 1);
-      const group = image === '{';
-      if (group) parent.hasGroup = true;
-      const aggregate = aggregates.includes(previous);
-      const expression = image === '(' && (parent.expression || previous === lex.bind ||
-        previous === lex.filter || calls.includes(previous) ||
-        // FILTER can take an IRI function call without surrounding parentheses.
-        beforePrevious === lex.filter && [lex.terminals.iriRef, lex.terminals.pNameLn, lex.terminals.pNameNs].includes(previous));
-      stack.push({ outer: text, open: image, height: 1, expression, aggregate,
-        allowAggregate: !group && !aggregate && parent.allowAggregate });
-      start = startOffset + 1;
-      text = '';
-    } else if ((image === ')' || image === '}' || image === ']') && stack.length > 1) {
-      text += source.slice(start, startOffset);
-      const frame = stack.pop();
-      const outer = stack.at(-1);
-      let close = image;
-      if (frame.height >= 16) {
-        if (image === '}' && frame.hasGroup) {
-          const group = parser.groupGraphPattern('{' + text + '}', context);
-          text = 'FILTER(' + save(group) + ')';
-          frame.height = 1;
-        } else if (image === ']' && outer.open === '[') {
-          // Inside another property list this whole node is an object. The
-          // outermost list may stand alone as a triple, so leave it intact.
-          text = save(parser.blankNodePropertyListPath('[' + text + ']', context));
-          frame.outer = frame.outer.slice(0, -1);
-          close = '';
-          frame.height = 1;
-        } else if (image === ')' && outer.open === '(' && !frame.expression) {
-          // Parenthesized graph terms can be either paths or collections.
-          // Let the enclosing grammar determine the role of this IRI before
-          // parsing the fragment. Only predicates can contain paths.
-          const iri = 'urn:' + prefix + parts.size;
-          const fragment = '(' + text + ')';
-          parts.set(iri, {
-            path: () => parser.path(fragment, context),
-            collection: () => parser.collectionPath(fragment, context),
-          });
-          text = '<' + iri + '>';
-          frame.outer = frame.outer.slice(0, -1);
-          close = '';
-          frame.height = 1;
-        } else if (image === ')' && frame.expression && !frame.alias && !frame.aggregate) {
-          // Keep AS, DISTINCT and aggregate-specific syntax in the enclosing
-          // grammar. A function or IN may contain several separate arguments.
-          const parseMode = new Set(context.parseMode);
-          if (frame.allowAggregate) parseMode.add('canParseAggregate');
-          const args = parser.expressionList('(' + text + ')', { ...context, parseMode });
-          text = args.val.map(save).join(',');
-          frame.height = 1;
-        }
-      }
-      outer.height = Math.max(outer.height ?? 0, frame.height + 1);
-      text = frame.outer + text + close;
-      start = startOffset + 1;
-    } else if (tokenType === lex.as || tokenType === lex.distinct) {
-      parent.alias = true;
-    } else if ([lex.select, lex.having, lex.order, lex.groupByGroup].includes(tokenType)) {
-      parent.expression = true;
-      parent.allowAggregate = tokenType !== lex.groupByGroup;
-    } else if (tokenType === lex.values || tokenType === lex.where) {
-      parent.expression = false;
-      parent.allowAggregate = false;
-    }
-    beforePrevious = previous;
-    previous = tokenType;
-  }
-  if (!parts.size || stack.length !== 1) throw new Unsupported('a query this deeply nested');
-  return parser.queryUnit(text + source.slice(start), context);
-}
-
 export function parse(source, prefixes, base) {
   source = escapes(source);
   checkDepth(source);
   const context = () => completeParseContext({ skipValidation: true, astFactory: new AstFactory() });
-  const parts = new Map();
   let ast;
   try {
     ast = parser.queryUnit(source, context());
   } catch (e) {
     if (e instanceof TypeError) throw new Error(e.message, { cause: e });
-    if (e instanceof RangeError) ast = nestedQuery(source, context(), parts);
-    else {
-      // Only build the Update grammar on a failed query. Valid updates must
-      // still raise Unsupported, while malformed requests remain syntax errors.
-      updates ??= build(updateParserBuilder);
-      try { ast = updates.updateUnit(source, context()); } catch { throw e; }
-    }
+    // translate() reports a stack that ran out as Unsupported.
+    if (e instanceof RangeError) throw e;
+    // Only build the Update grammar on a failed query. Valid updates must
+    // still raise Unsupported, while malformed requests remain syntax errors.
+    updates ??= build(updateParserBuilder);
+    try { ast = updates.updateUnit(source, context()); } catch { throw e; }
   }
   const namespaces = new Map(Object.entries(prefixes));
   function declarations(defs) {
@@ -271,12 +178,9 @@ export function parse(source, prefixes, base) {
     if (t.type === 'tripleCollection') return term(t.identifier);
     const { value, prefix, langOrIri } = t;
     switch (t.subType) {
-      case 'variable':
-        if (parts.has(value)) throw new Unsupported('a query this deeply nested');
-        return { termType: 'Variable', value };
+      case 'variable': return { termType: 'Variable', value };
       case 'blankNode': return { termType: 'BlankNode', value: t.label.replace(/^e_e_/, 'e_') };
       case 'namedNode':
-        if (parts.get(value)?.path) return term(parts.get(value).path());
         if (prefix === undefined) return named(resolve(value, base));
         if (!namespaces.has(prefix)) throw new Error(`Unknown prefix: ${prefix}`);
         return named(resolve(namespaces.get(prefix) + value, base));
@@ -289,13 +193,6 @@ export function parse(source, prefixes, base) {
       }
       default: throw new Error(`Unexpected term: ${t.subType}`);
     }
-  }
-
-  function graphNode(node) {
-    const part = parts.get(node.value);
-    if (node.subType === 'namedNode' && part?.collection) return part.collection();
-    if (node.subType === 'variable' && part?.type === 'tripleCollection') return part;
-    return node;
   }
 
   // Emit the enclosing triples before expanding their children. Lists and
@@ -314,8 +211,7 @@ export function parse(source, prefixes, base) {
         result.push(...triples(node.triples, node.subType === 'list'));
         continue;
       }
-      const { predicate } = node;
-      const subject = graphNode(node.subject), object = graphNode(node.object);
+      const { subject, predicate, object } = node;
       if (subject.loc.start !== undefined) flush();
       if (subject.triples) pending.push({ objects: [subject] });
       result.push({ subject: term(subject), predicate: term(predicate), object: term(object) });
@@ -330,7 +226,6 @@ export function parse(source, prefixes, base) {
   }
 
   function expression(e) {
-    if (e.subType === 'variable' && parts.has(e.value)) return expression(parts.get(e.value));
     if (e.type !== 'expression') return term(e);
     const { subType, distinct, aggregation, separator } = e;
     if (subType === 'aggregate') {
@@ -366,11 +261,6 @@ export function parse(source, prefixes, base) {
   // Even in permissive mode, BIND cannot reuse a triple variable from a
   // preceding basic pattern or group at this level.
   function patterns(nodes) {
-    // Restore a split group's contents before checking BIND scope.
-    if (parts.size && nodes.length === 1 && nodes[0].subType === 'filter') {
-      const group = parts.get(nodes[0].expression.value);
-      if (group?.subType === 'group') nodes = group.patterns;
-    }
     const result = nodes.map(pattern);
     if (result.some(p => p.type === 'bind')) {
       const bound = new Set();
