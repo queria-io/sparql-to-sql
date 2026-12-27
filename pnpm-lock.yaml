@@ -11,6 +11,9 @@ importers:
       '@noble/hashes':
         specifier: ^2.5.1
         version: 2.5.1
+      '@traqula/core':
+        specifier: 1.8.0
+        version: 1.8.0
       '@traqula/parser-sparql-1-1':
         specifier: 1.8.0
         version: 1.8.0

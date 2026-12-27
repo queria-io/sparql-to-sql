@@ -184,6 +184,13 @@ test('parser: depth counts real tokens only', () => {
   assert.throws(() => translate(group(201), mapping), Unsupported);
   for (const [open, close] of [['(', ')'], ['[ ex:next ', ']']])
     assert.throws(() => translate(`${P}SELECT * { ?s ex:next ${open.repeat(10_000)}?x${close.repeat(10_000)} }`, mapping), Unsupported);
+  for (const term of ['[]', '( )', '[ ]', '()']) {
+    const query = n => 'SELECT *' + '{'.repeat(n) + '?s ?p ' + term + '}'.repeat(n);
+    assert.deepEqual(translate(query(199), mapping).vars, ['s', 'p']);
+    assert.throws(() => translate(query(200), mapping), Unsupported);
+  }
+  const properties = '[<urn:next>'.repeat(199) + '?x' + ']'.repeat(199);
+  assert.deepEqual(translate('SELECT *{?s ?p' + properties + '}', []).vars, ['s', 'p', 'x']);
   const brackets = '('.repeat(201);
   translate(`SELECT * { # ${brackets}\n ?s <http://e/${brackets}> "${brackets}" }`, mapping);
 });
@@ -193,9 +200,15 @@ test('parser: literal escapes are decoded once', () => {
   assert.equal(translate(q, mapping).sql, translate(plain, mapping).sql);
 });
 test('parser: invalid rows and variable reuse are syntax errors', () => {
-  for (const q of ['SELECT * { VALUES (?a ?b) { (1) } }', 'SELECT * { VALUES (?a) { (1 2) } }',
+  for (const q of ['SELECT * { VALUES (?x ?x) { (1) } }', 'SELECT * { VALUES (?a ?b) { (1) } }', 'SELECT * { VALUES (?a) { (1 2) } }',
     'SELECT ?x ?x {}', 'SELECT * { ?s ?p ?o BIND(1 AS ?o) }'])
     assert.throws(() => translate(q, mapping), e => e.constructor === Error);
+});
+
+test('parser: resolve update IRIs before reporting unsupported operations', () => {
+  for (const q of ['INSERT DATA { ex:s ex:p 1 }', 'INSERT DATA { <s> <p> 1 }'])
+    assert.throws(() => translate(q, mapping), e => e.constructor === Error);
+  assert.throws(() => translate('PREFIX ex: <urn:x:> INSERT DATA { ex:s ex:p 1 }; DELETE WHERE { ex:s ex:p ?o }', mapping), Unsupported);
 });
 
 let failed = 0;

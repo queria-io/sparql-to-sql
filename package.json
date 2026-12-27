@@ -23,7 +23,7 @@
     "src"
   ],
   "engines": {
-    "node": ">=22"
+    "node": ">=22.12.0"
   },
   "scripts": {
     "typecheck": "tsc -p .",
@@ -38,6 +38,7 @@
   },
   "dependencies": {
     "@noble/hashes": "^2.5.1",
+    "@traqula/core": "1.8.0",
     "@traqula/parser-sparql-1-1": "1.8.0",
     "@traqula/rules-sparql-1-1": "1.8.0",
     "n3": "^2.13.12"

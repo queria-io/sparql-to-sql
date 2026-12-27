@@ -1,6 +1,7 @@
 // Adapt Traqula's SPARQL 1.1 tree to the terms and patterns used by the SQL translator.
+import { LexerBuilder, ParserBuilder } from '@traqula/core';
 import { queryUnitParserBuilder, updateParserBuilder } from '@traqula/parser-sparql-1-1';
-import { AstFactory, completeParseContext, lex, updateNoReuseBlankNodeLabels } from '@traqula/rules-sparql-1-1';
+import { AstFactory, completeParseContext, gram, lex, updateNoReuseBlankNodeLabels } from '@traqula/rules-sparql-1-1';
 import { Unsupported } from './errors.js';
 
 const MAX_DEPTH = 200;
@@ -12,9 +13,67 @@ const wildcard = Object.create({ termType: 'Wildcard', value: '*' });
 
 // Share the grammar, but give every parse its own blank node counter and prefix map.
 // Source positions distinguish abbreviated triples and numbers from explicit terms.
-const grammar = lex.sparql11LexerBuilder;
+// Match separators only at token boundaries. Like GROUP BY, NOT and the next
+// keyword may also be adjacent. Prefixed names take precedence over keywords.
+const gap = `(?:${lex.patterns.atLeastOneBlankPattern.source})?`;
+const grammar = LexerBuilder.create(lex.sparql11LexerBuilder)
+  .replace({ ...lex.builtIn.notexists, PATTERN: new RegExp(`not${gap}exists`, 'i') })
+  .replace({ ...lex.notIn, PATTERN: new RegExp(`not${gap}in`, 'i') })
+  // SPARQL DECIMAL allows zero digits before the decimal point.
+  .replace({ ...lex.terminals.decimal, PATTERN: /\d*\.\d+/ })
+  .replace({ ...lex.terminals.decimalPositive, PATTERN: /\+\d*\.\d+/ })
+  .replace({ ...lex.terminals.decimalNegative, PATTERN: /-\d*\.\d+/ });
 const config = { tokenVocabulary: grammar.tokenVocabulary, lexerConfig: { positionTracking: 'full' } };
-const parser = queryUnitParserBuilder.build(config);
+// Check row length while the parser still has positional values. Repeated
+// variable names coalesce into a single key in the resulting VALUES object.
+function build(builder) {
+  return ParserBuilder.create(builder).patchRule({
+    ...gram.inlineDataFull,
+    impl: dsl => {
+      const read = gram.inlineDataFull.impl(dsl);
+      return context => read({ ...context, skipValidation: false });
+    },
+  }).patchRule({
+    // PathNegatedPropertySet also permits an empty set. The lexer emits
+    // NIL for both () and ( WS* ), distinct from an opening parenthesis.
+    ...gram.pathNegatedPropertySet,
+    impl: ({ ACTION, CONSUME, OR, OPTION, MANY, SUBRULE1, SUBRULE2, SUBRULE3 }) => context => {
+      const f = context?.astFactory;
+      const start = CONSUME(lex.symbols.exclamation);
+      // The factory requires a nonempty path. Comments inside an empty
+      // pair of parentheses produce separate tokens instead of NIL.
+      const empty = end => ({ type: 'path', subType: '!', items: [], loc: f.sourceLocation(start, end) });
+      return OR([
+        { ALT: () => {
+          const nil = CONSUME(lex.terminals.nil);
+          return ACTION(() => empty(nil));
+        } },
+        { ALT: () => {
+          const item = SUBRULE1(gram.pathOneInPropertySet);
+          return ACTION(() => f.path('!', [item], f.sourceLocation(start, item)));
+        } },
+        { ALT: () => {
+          const open = CONSUME(lex.symbols.LParen);
+          const items = [];
+          OPTION(() => {
+            items.push(SUBRULE2(gram.pathOneInPropertySet));
+            MANY(() => {
+              CONSUME(lex.symbols.pipe);
+              items.push(SUBRULE3(gram.pathOneInPropertySet));
+            });
+          });
+          const close = CONSUME(lex.symbols.RParen);
+          return ACTION(() => {
+            if (!items.length) return empty(close);
+            const item = items.length === 1 ? items[0] : f.path('|', items, f.sourceLocation(open, close));
+            return f.path('!', [item], f.sourceLocation(start, close));
+          });
+        } },
+      ]);
+    },
+  }).build(config);
+}
+const parser = build(queryUnitParserBuilder);
 let updates;
 let lexer;
 function tokens(source) {
@@ -29,9 +88,11 @@ function checkDepth(source) {
   if (opens <= MAX_DEPTH) return;
 
   let depth = 0;
-  for (const { image } of tokens(source)) {
-    if (image === '(' || image === '{' || image === '[') {
+  for (const { image, tokenType } of tokens(source)) {
+    const empty = tokenType === lex.terminals.nil || tokenType === lex.terminals.anon;
+    if (empty || image === '(' || image === '{' || image === '[') {
       if (++depth > MAX_DEPTH) throw new Unsupported(`brackets nested deeper than ${MAX_DEPTH}`);
+      if (empty) depth--;
     } else if (image === ')' || image === '}' || image === ']') depth--;
   }
 }
@@ -39,8 +100,20 @@ function checkDepth(source) {
 // Keep escaped backslashes intact. A codepoint denoting a quote, backslash or line
 // break in a literal must survive lexing without terminating or escaping the string.
 function escapes(source) {
-  return source.replace(/\\\\|\\u([\da-fA-F]{4})|\\U([\da-fA-F]{8})/g, (match, short, long) => {
+  if (!/\\[uU]/.test(source)) return source;
+  const escape = /\\\\|\\u([\da-fA-F]{4})|\\U([\da-fA-F]{8})/g;
+  // Locate comments without confusing a hash in an IRI or literal with a
+  // comment. Mask escapes at the same offsets so the lexer can read them.
+  const input = source.includes('#') && tokens(source.replace(escape, m => 'x'.repeat(m.length)));
+  let i = 0;
+  return source.replace(escape, (match, short, long, offset) => {
     if (!short && !long) return match;
+    if (input) {
+      while (i < input.length && input[i].startOffset + input[i].image.length <= offset) i++;
+      const token = input[i];
+      // Comments are skipped or included in a compound keyword.
+      if (!token || offset < token.startOffset || /^(not|insert|delete)\s*#/i.test(token.image)) return match;
+    }
     const code = Number.parseInt(short ?? long, 16);
     if (code > 0x10ffff) throw new Error('Invalid Unicode codepoint');
     const ch = String.fromCodePoint(code);
@@ -67,31 +140,84 @@ function nestedQuery(source, context, parts) {
     parts.set(name, part);
     return '?' + name;
   };
-  const stack = [];
-  let start = 0, text = '';
-  for (const token of tokens(source)) {
-    const { image, startOffset } = token;
-    if (image === '(' || image === '{') {
+  // Measure the remaining height from the leaves. A shallow sibling (such
+  // as a VALUES row or COUNT(*)) never needs splitting at any outer depth.
+  const stack = [{}];
+  const calls = lex.builtIn.allBuiltInCalls.tokenVocabulary;
+  const aggregates = ['count', 'sum', 'min', 'max', 'avg', 'sample', 'groupConcat'].map(k => lex.builtIn[k]);
+  let start = 0, text = '', previous, beforePrevious;
+  for (const { image, startOffset, tokenType } of tokens(source)) {
+    const parent = stack.at(-1);
+    if (image === '(' || image === '{' || image === '[') {
       text += source.slice(start, startOffset + 1);
-      if (stack.length && image === '{') stack.at(-1).hasGroup = true;
-      stack.push({ outer: text, hasGroup: false });
+      const group = image === '{';
+      if (group) parent.hasGroup = true;
+      const aggregate = aggregates.includes(previous);
+      const expression = image === '(' && (parent.expression || previous === lex.bind ||
+        previous === lex.filter || calls.includes(previous) ||
+        // FILTER can take an IRI function call without surrounding parentheses.
+        beforePrevious === lex.filter && [lex.terminals.iriRef, lex.terminals.pNameLn, lex.terminals.pNameNs].includes(previous));
+      stack.push({ outer: text, open: image, height: 1, expression, aggregate,
+        allowAggregate: !group && !aggregate && parent.allowAggregate });
       start = startOffset + 1;
       text = '';
-    } else if ((image === ')' || image === '}') && stack.length) {
+    } else if ((image === ')' || image === '}' || image === ']') && stack.length > 1) {
       text += source.slice(start, startOffset);
-      if (stack.length % 24 === 0) {
-        if (image === ')') {
-          text = parser.expressionList('(' + text + ')', context).val.map(save).join(',');
-        } else if (stack.at(-1).hasGroup) {
+      const frame = stack.pop();
+      const outer = stack.at(-1);
+      let close = image;
+      if (frame.height >= 16) {
+        if (image === '}' && frame.hasGroup) {
           const group = parser.groupGraphPattern('{' + text + '}', context);
           text = 'FILTER(' + save(group) + ')';
+          frame.height = 1;
+        } else if (image === ']' && outer.open === '[') {
+          // Inside another property list this whole node is an object. The
+          // outermost list may stand alone as a triple, so leave it intact.
+          text = save(parser.blankNodePropertyListPath('[' + text + ']', context));
+          frame.outer = frame.outer.slice(0, -1);
+          close = '';
+          frame.height = 1;
+        } else if (image === ')' && outer.open === '(' && !frame.expression) {
+          // Parenthesized graph terms can be either paths or collections.
+          // Let the enclosing grammar determine the role of this IRI before
+          // parsing the fragment. Only predicates can contain paths.
+          const iri = 'urn:' + prefix + parts.size;
+          const fragment = '(' + text + ')';
+          parts.set(iri, {
+            path: () => parser.path(fragment, context),
+            collection: () => parser.collectionPath(fragment, context),
+          });
+          text = '<' + iri + '>';
+          frame.outer = frame.outer.slice(0, -1);
+          close = '';
+          frame.height = 1;
+        } else if (image === ')' && frame.expression && !frame.alias && !frame.aggregate) {
+          // Keep AS, DISTINCT and aggregate-specific syntax in the enclosing
+          // grammar. A function or IN may contain several separate arguments.
+          const parseMode = new Set(context.parseMode);
+          if (frame.allowAggregate) parseMode.add('canParseAggregate');
+          const args = parser.expressionList('(' + text + ')', { ...context, parseMode });
+          text = args.val.map(save).join(',');
+          frame.height = 1;
         }
       }
-      text = stack.pop().outer + text + image;
+      outer.height = Math.max(outer.height ?? 0, frame.height + 1);
+      text = frame.outer + text + close;
       start = startOffset + 1;
+    } else if (tokenType === lex.as || tokenType === lex.distinct) {
+      parent.alias = true;
+    } else if ([lex.select, lex.having, lex.order, lex.groupByGroup].includes(tokenType)) {
+      parent.expression = true;
+      parent.allowAggregate = tokenType !== lex.groupByGroup;
+    } else if (tokenType === lex.values || tokenType === lex.where) {
+      parent.expression = false;
+      parent.allowAggregate = false;
     }
+    beforePrevious = previous;
+    previous = tokenType;
   }
-  if (!parts.size || stack.length) throw new Unsupported('a query this deeply nested');
+  if (!parts.size || stack.length !== 1) throw new Unsupported('a query this deeply nested');
   return parser.queryUnit(text + source.slice(start), context);
 }
 
@@ -104,26 +230,40 @@ export function parse(source, prefixes, base) {
   try {
     ast = parser.queryUnit(source, context());
   } catch (e) {
-    // With validation disabled, an overlong VALUES row indexes past the variable list.
     if (e instanceof TypeError) throw new Error(e.message, { cause: e });
     if (e instanceof RangeError) ast = nestedQuery(source, context(), parts);
     else {
       // Only build the Update grammar on a failed query. Valid updates must
       // still raise Unsupported, while malformed requests remain syntax errors.
-      updates ??= updateParserBuilder.build(config);
+      updates ??= build(updateParserBuilder);
       try { ast = updates.updateUnit(source, context()); } catch { throw e; }
     }
   }
   const namespaces = new Map(Object.entries(prefixes));
-  for (const def of ast.context ?? []) {
-    const iri = resolve(def.value.value, base);
-    if (def.subType === 'base') base = iri;
-    else namespaces.set(def.key, iri);
+  function declarations(defs) {
+    for (const def of defs) {
+      const iri = resolve(def.value.value, base);
+      if (def.subType === 'base') base = iri;
+      else namespaces.set(def.key, iri);
+    }
   }
   if (ast.type === 'update') {
     updateNoReuseBlankNodeLabels(ast);
+    // Each prologue applies to its operation and subsequent operations.
+    for (const { context, operation } of ast.updates) {
+      declarations(context);
+      const pending = [operation];
+      while (pending.length) {
+        const node = pending.pop();
+        if (node?.subType === 'namedNode') term(node);
+        else if (node && typeof node === 'object') {
+          for (const child of Object.values(node)) pending.push(child);
+        }
+      }
+    }
     return { type: 'update' };
   }
+  declarations(ast.context);
 
   function term(t) {
     if (t.type === 'wildcard') return wildcard;
@@ -136,6 +276,7 @@ export function parse(source, prefixes, base) {
         return { termType: 'Variable', value };
       case 'blankNode': return { termType: 'BlankNode', value: t.label.replace(/^e_e_/, 'e_') };
       case 'namedNode':
+        if (parts.get(value)?.path) return term(parts.get(value).path());
         if (prefix === undefined) return named(resolve(value, base));
         if (!namespaces.has(prefix)) throw new Error(`Unknown prefix: ${prefix}`);
         return named(resolve(namespaces.get(prefix) + value, base));
@@ -148,6 +289,13 @@ export function parse(source, prefixes, base) {
       }
       default: throw new Error(`Unexpected term: ${t.subType}`);
     }
+  }
+
+  function graphNode(node) {
+    const part = parts.get(node.value);
+    if (node.subType === 'namedNode' && part?.collection) return part.collection();
+    if (node.subType === 'variable' && part?.type === 'tripleCollection') return part;
+    return node;
   }
 
   // Emit the enclosing triples before expanding their children. Lists and
@@ -166,7 +314,8 @@ export function parse(source, prefixes, base) {
         result.push(...triples(node.triples, node.subType === 'list'));
         continue;
       }
-      const { subject, predicate, object } = node;
+      const { predicate } = node;
+      const subject = graphNode(node.subject), object = graphNode(node.object);
       if (subject.loc.start !== undefined) flush();
       if (subject.triples) pending.push({ objects: [subject] });
       result.push({ subject: term(subject), predicate: term(predicate), object: term(object) });
@@ -189,14 +338,16 @@ export function parse(source, prefixes, base) {
       return { expression: expression(e.expression[0]), type: 'aggregate', aggregation, distinct, separator };
     }
     if (subType === 'functionCall') return { type: subType, args: e.args.map(expression), distinct, function: term(e.function) };
-    const operator = ['uplus', 'uminus'].includes(e.operator) ? e.operator.toUpperCase() : e.operator;
+    // Traqula removes spaces from operator names but retains comments and tabs.
+    let operator = e.operator;
+    if (operator.startsWith('not')) operator = subType === 'patternOperation' ? 'notexists' : 'notin';
+    if (operator === 'uplus' || operator === 'uminus') operator = operator.toUpperCase();
     const args = subType === 'patternOperation' ? [unwrap(pattern(e.args))] : e.args.map(expression);
     return { type: 'operation', operator, args: ['in', 'notin'].includes(operator) ? [args[0], args.slice(1)] : args };
   }
 
   const unwrap = p => p.type === 'group' && p.patterns.length === 1 ? p.patterns[0] : p;
   const values = p => p.values.map(row => Object.fromEntries(p.variables.map(({ value }) => {
-    if (!Object.hasOwn(row, value)) throw new Error('Inconsistent VALUES length');
     return ['?' + value, row[value] && term(row[value])];
   })));
   function pattern(p) {
